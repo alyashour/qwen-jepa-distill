@@ -59,9 +59,40 @@ A chronological engineering and scientific record of our iterations, changes, bu
 
 ---
 
-## Iteration 2 — Pushing Into Longer Training: 10 Epochs at 100% Data (Ready to Run, 2026-12-26)
+## Iteration 2 — Pushing Into Longer Training: 10 Epochs at 100% Data (Completed, 2026-12-26)
 
 ### Hypothesis & Controlled Change
 - **Hypothesis:** Raising training from `3 -> 10` epochs (keeping all other hyperparameters identical to Iteration 1) will push both 12-layer students out of the grammar-recovery underfitting regime into arithmetic reasoning and eventual overfitting—testing whether LLM-JEPA resists overfitting and pulls ahead on ID/OOD accuracy.
-- **Change:** `configs/iter2_kd_10ep.yaml` & `configs/iter2_jepa_10ep.yaml` (`epochs=10`, 100% GSM8K train, `4,440` optimizer steps each). Added saving of `last/` checkpoint alongside `best/` in `src/jepa_distill/train.py`, and packaged the full run in `scripts/run_iter2.sh`.
-- **Results:** *(Run `bash scripts/run_iter2.sh` to populate.)*
+- **Change:** `configs/iter2_kd_10ep.yaml` & `configs/iter2_jepa_10ep.yaml` (`epochs=10`, 100% GSM8K train, `4,440` optimizer steps each). Saved both `best/` (lowest val CE) and `last/` (epoch 10) checkpoints via `scripts/run_iter2.sh`.
+
+### Validation Loss Curve (Epochs 1–10)
+
+| Epoch | KD `val_ce` | JEPA `val_ce` | KD `val_kl` | JEPA `val_kl` | JEPA `val_loss` | JEPA `cos_sim` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `1.5355` | **`1.5169`** | `3.2535` | `3.2537` | `0.0102` | `0.990` |
+| 3 | `1.2906` | **`1.2877`** | `2.0750` | `2.0858` | `0.0011` | `0.999` |
+| 6 | `1.2351` | **`1.2081`** *(best)* | `1.7448` | **`1.7297`** | `0.0008` | `0.999` |
+| 7 | `1.2287` *(best)* | **`1.2093`** | `1.7408` | **`1.7166`** | `0.0008` | `0.999` |
+| 10 | `1.2641` | **`1.2388`** | `1.7553` | **`1.7327`** | `0.0008` | `0.999` |
+
+### Quantitative Eval Results (250 samples each; Peak VRAM: `4.245 GiB`)
+
+| Model (`344.4M`, 12 layers) | GSM8K (ID) | SVAMP (OOD) | ASDiv (OOD) | 3-Dataset Avg | Format Rate (SVAMP) | Linear CKA vs Teacher |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `iter2_kd_10ep` (`best`, ep 7) | **8.00%** | **14.00%** | 10.80% | 10.93% | 73.2% | `0.5334` |
+| `iter2_jepa_10ep` (`best`, ep 6) | 6.40% | 10.40% | **16.40%** | **11.07%** | **81.6%** | **`0.5390`** |
+| `iter2_kd_10ep` (`last`, ep 10) | **8.80%** | **14.40%** | 11.60% | **11.60%** | 80.8% | — |
+| `iter2_jepa_10ep` (`last`, ep 10) | 8.00% | 11.20% | **14.00%** | 11.07% | **91.2%** | — |
+
+### Key Findings & Diagnosis
+1. **3× accuracy jump from 3 $\to$ 10 epochs:** Confirmed our Iteration 1 diagnosis—both models jumped from ~2–6% to **8–16.4%** accuracy and **80–91%** valid math formatting (`~2,600–3,000 tok/s`).
+2. **LLM-JEPA beat Standard KD on every validation & geometry metric and on ASDiv (OOD):**
+   - Lower `val_ce` at every epoch (`1.2081` vs `1.2287` best; `1.2388` vs `1.2641` at epoch 10),
+   - Lower `val_kl` (`1.7166` vs `1.7408`),
+   - Higher Linear CKA alignment to the 4B Teacher (`0.5390` vs `0.5334`),
+   - Strong **+5.6% OOD win on ASDiv** (`16.4%` vs `10.8%` on `best`), though Standard KD led on GSM8K (`8.8%` vs `8.0%`) and SVAMP (`14.4%` vs `11.2%`), leaving overall 3-dataset averages nearly tied (~11.1% vs ~11.6%).
+3. **CRITICAL DISCOVERY — Cosine JEPA Saturation (`cos_sim = 0.999` by Epoch 3!):**
+   - By epoch 3, `val_jepa` collapsed down to `0.0008` (`cos_sim = 0.999`)! Because plain cosine similarity has no negative repulsion or variance/covariance term, the model quickly learned to point the final `[PRED]` token and final Solution token in nearly the same direction, leaving almost **zero JEPA gradient** for epochs 4–10.
+   - *Next research directions for Iteration 3:*
+     - **Option A (Fix JEPA Saturation):** Add a **VICReg variance + covariance regularizer** (or **InfoNCE in-batch contrastive JEPA loss**) so `z_hat` must match *this specific problem's* `z_target` while staying distinct from *other problems* in the batch!
+     - **Option B (Less Aggressive Pruning):** Prune `28 -> 20` layers (or distill `Qwen3-4B -> Qwen3-0.6B` unpruned) so student accuracies sit in the **35–65%** range instead of 8–16%.

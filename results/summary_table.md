@@ -2,6 +2,18 @@
 
 | Run / File | Dataset | Rerank N | Accuracy (%) | Format Rate (%) | Tok/s |
 | :--- | :--- | ---: | ---: | ---: | ---: |
+| `iter2_jepa_10ep_best_asdiv` | asdiv | 1 | 16.40% | 78.8% | 2722.5 |
+| `iter2_jepa_10ep_best_gsm8k` | gsm8k | 1 | 6.40% | 64.4% | 2635.4 |
+| `iter2_jepa_10ep_best_svamp` | svamp | 1 | 10.40% | 81.6% | 2840.5 |
+| `iter2_jepa_10ep_last_asdiv` | asdiv | 1 | 14.00% | 87.6% | 2529.6 |
+| `iter2_jepa_10ep_last_gsm8k` | gsm8k | 1 | 8.00% | 72.8% | 2278.0 |
+| `iter2_jepa_10ep_last_svamp` | svamp | 1 | 11.20% | 91.2% | 2544.6 |
+| `iter2_kd_10ep_best_asdiv` | asdiv | 1 | 10.80% | 80.4% | 3026.0 |
+| `iter2_kd_10ep_best_gsm8k` | gsm8k | 1 | 8.00% | 64.8% | 2831.6 |
+| `iter2_kd_10ep_best_svamp` | svamp | 1 | 14.00% | 73.2% | 3061.8 |
+| `iter2_kd_10ep_last_asdiv` | asdiv | 1 | 11.60% | 78.4% | 2913.7 |
+| `iter2_kd_10ep_last_gsm8k` | gsm8k | 1 | 8.80% | 66.4% | 2811.2 |
+| `iter2_kd_10ep_last_svamp` | svamp | 1 | 14.40% | 80.8% | 3046.0 |
 | `jepa_100pct_asdiv` | asdiv | 1 | 5.20% | 52.4% | 1639.2 |
 | `jepa_100pct_gsm8k` | gsm8k | 1 | 2.40% | 38.0% | 1578.0 |
 | `jepa_100pct_rerank4_gsm8k` | gsm8k | 4 | 2.00% | 78.0% | 840.8 |
