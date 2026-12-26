@@ -3,7 +3,12 @@
 import torch
 import torch.nn.functional as F
 
-from jepa_distill.losses import compute_ce_loss, compute_jepa_loss, compute_topk_kl_loss
+from jepa_distill.losses import (
+    compute_ce_loss,
+    compute_jepa_infonce_loss,
+    compute_jepa_loss,
+    compute_topk_kl_loss,
+)
 
 
 def test_ce_loss_ignores_prompt_tokens():
@@ -72,3 +77,24 @@ def test_jepa_loss_stop_gradient_on_target_only():
     assert target.grad is None, "Target embedding must be stop-gradient (detached)!"
     assert -1.0 <= metrics["jepa_cos_sim"] <= 1.0
     assert metrics["pred_embed_std"] > 0
+
+
+def test_jepa_infonce_penalizes_collapsed_constant_vectors():
+    # Collapsed constant vectors should get high InfoNCE loss (~log(Q+1)), not ~0
+    q_size = 32
+    const = torch.ones(2, 64)
+    const_queue = torch.ones(q_size, 64)
+    collapsed_loss, m_col = compute_jepa_infonce_loss(const, const, neg_queue=const_queue, temperature=0.1)
+    assert collapsed_loss.item() > 3.0  # log(33) ~= 3.50
+    assert abs(m_col["jepa_cos_sim"] - m_col["jepa_neg_sim"]) < 1e-4
+
+    # Distinct matching pairs should get near-zero InfoNCE loss and stop-grad on target
+    torch.manual_seed(7)
+    target = torch.randn(2, 64, requires_grad=True)
+    pred = target.detach().clone().requires_grad_(True)
+    neg_queue = torch.randn(q_size, 64)
+    good_loss, m_good = compute_jepa_infonce_loss(pred, target, neg_queue=neg_queue, temperature=0.1)
+    good_loss.backward()
+    assert good_loss.item() < 0.1
+    assert pred.grad is not None and target.grad is None
+    assert m_good["jepa_cos_sim"] > m_good["jepa_neg_sim"] + 0.5

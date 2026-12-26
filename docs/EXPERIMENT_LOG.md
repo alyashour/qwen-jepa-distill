@@ -93,6 +93,16 @@ A chronological engineering and scientific record of our iterations, changes, bu
    - Strong **+5.6% OOD win on ASDiv** (`16.4%` vs `10.8%` on `best`), though Standard KD led on GSM8K (`8.8%` vs `8.0%`) and SVAMP (`14.4%` vs `11.2%`), leaving overall 3-dataset averages nearly tied (~11.1% vs ~11.6%).
 3. **CRITICAL DISCOVERY — Cosine JEPA Saturation (`cos_sim = 0.999` by Epoch 3!):**
    - By epoch 3, `val_jepa` collapsed down to `0.0008` (`cos_sim = 0.999`)! Because plain cosine similarity has no negative repulsion or variance/covariance term, the model quickly learned to point the final `[PRED]` token and final Solution token in nearly the same direction, leaving almost **zero JEPA gradient** for epochs 4–10.
-   - *Next research directions for Iteration 3:*
-     - **Option A (Fix JEPA Saturation):** Add a **VICReg variance + covariance regularizer** (or **InfoNCE in-batch contrastive JEPA loss**) so `z_hat` must match *this specific problem's* `z_target` while staying distinct from *other problems* in the batch!
-     - **Option B (Less Aggressive Pruning):** Prune `28 -> 20` layers (or distill `Qwen3-4B -> Qwen3-0.6B` unpruned) so student accuracies sit in the **35–65%** range instead of 8–16%.
+   - *Root cause identified:* In Iteration 2, `target_emb` was taken at `<eos>` (the final token of View 2), which receives **zero** causal LM/KL gradient (nothing follows `<eos>`), while `[PRED]` also receives zero LM gradient—giving the optimizer an unconstrained shortcut to align both to a generic constant direction (`cos_sim = 0.999`).
+
+---
+
+## Iteration 3 — Fixing Soft JEPA Saturation: Mean-Pooled Target + Queue-InfoNCE (Ready to Run, 2026-12-26)
+
+### Hypothesis & Controlled Changes
+- **Hypothesis:** Closing the `<eos>` loophole via **mean-pooling non-`<eos>` Solution tokens** (every token constrained by CE + KL) and replacing plain cosine loss with **Queue-based InfoNCE** (`Q=64` FIFO queue of past solution embeddings, `tau_jepa=0.1`) will eliminate soft saturation, keep a healthy `pos_sim - neg_sim` discrimination margin throughout all 10 epochs, and improve ID/OOD generalization over both `iter2_kd_10ep` and `iter2_jepa_10ep`.
+- **Changes:**
+  - Added `compute_jepa_infonce_loss` in `src/jepa_distill/losses.py` (with unit test proving collapsed constant vectors get high loss `> 3.0`, not `0`).
+  - Added `EmbeddingQueue` (`Q=64`, ~256 KB) and `pool_target_embeddings(..., pool_mode="mean")` (excluding `<eos>`) in `src/jepa_distill/train.py`, logging both `pos` (`jepa_cos_sim`) and `neg` (`jepa_neg_sim`).
+  - Created `configs/iter3_jepa_infonce_10ep.yaml` (`jepa_weight=0.25` to balance InfoNCE's `~log(65)=4.17` initial scale against CE/KL) and `scripts/run_iter3.sh`.
+- **Results:** *(Run `bash scripts/run_iter3.sh` to populate — compares directly against Iteration 2's `iter2_kd_10ep` and `iter2_jepa_10ep`!)*

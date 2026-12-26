@@ -119,6 +119,66 @@ def compute_jepa_loss(
         )
         metrics = {
             "jepa_cos_sim": cos_sim.mean().item(),
+            "jepa_neg_sim": 0.0,
+            "pred_embed_std": pred_std,
+            "target_embed_std": tgt_std,
+        }
+    return loss, metrics
+
+
+def compute_jepa_infonce_loss(
+    pred_emb: torch.Tensor,
+    target_emb: torch.Tensor,
+    neg_queue: torch.Tensor | None = None,
+    temperature: float = 0.1,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Contrastive InfoNCE JEPA loss using a FIFO queue of past solution embeddings.
+
+    Prevents soft JEPA saturation (constant-direction shortcuts) even with small
+    micro-batches (e.g., batch_size=2 on 8 GiB VRAM) by forcing `pred_emb` to
+    match its own `target_emb` more closely than `Q` other recent solutions.
+    """
+    pred_norm = F.normalize(pred_emb.float(), dim=-1)
+    tgt_norm = F.normalize(target_emb.detach().float(), dim=-1)
+
+    # Positive cosine similarity: [B, 1]
+    pos_sim = (pred_norm * tgt_norm).sum(dim=-1, keepdim=True)
+
+    # Negative cosine similarities against recent solutions in the queue: [B, Q]
+    if neg_queue is not None and neg_queue.numel() > 0:
+        queue_norm = F.normalize(neg_queue.detach().float().to(pred_norm.device), dim=-1)
+        neg_sim = pred_norm @ queue_norm.T
+        logits = torch.cat([pos_sim, neg_sim], dim=-1) / float(temperature)
+        neg_sim_mean = neg_sim.mean().item()
+    else:
+        # Fallback on very first step before queue is populated: in-batch InfoNCE
+        sim_matrix = pred_norm @ tgt_norm.T
+        bsz = sim_matrix.size(0)
+        labels = torch.arange(bsz, device=sim_matrix.device)
+        loss = F.cross_entropy(sim_matrix / float(temperature), labels)
+        off_diag_mask = ~torch.eye(bsz, dtype=torch.bool, device=sim_matrix.device)
+        neg_sim_mean = sim_matrix[off_diag_mask].mean().item() if bsz > 1 else 0.0
+        with torch.no_grad():
+            pred_std = pred_emb.float().std(dim=0, unbiased=False).mean().item() if bsz > 1 else pred_emb.float().std().item()
+            tgt_std = tgt_norm.std(dim=0, unbiased=False).mean().item() if bsz > 1 else tgt_norm.std().item()
+        return loss, {
+            "jepa_cos_sim": pos_sim.mean().item(),
+            "jepa_neg_sim": neg_sim_mean,
+            "pred_embed_std": pred_std,
+            "target_embed_std": tgt_std,
+        }
+
+    # Positive pair is always at column index 0
+    labels = torch.zeros(pred_norm.size(0), dtype=torch.long, device=pred_norm.device)
+    loss = F.cross_entropy(logits, labels)
+
+    with torch.no_grad():
+        bsz = pred_emb.size(0)
+        pred_std = pred_emb.float().std(dim=0, unbiased=False).mean().item() if bsz > 1 else pred_emb.float().std().item()
+        tgt_std = tgt_norm.std(dim=0, unbiased=False).mean().item() if bsz > 1 else tgt_norm.std().item()
+        metrics = {
+            "jepa_cos_sim": pos_sim.mean().item(),
+            "jepa_neg_sim": neg_sim_mean,
             "pred_embed_std": pred_std,
             "target_embed_std": tgt_std,
         }

@@ -14,7 +14,12 @@ import yaml
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from jepa_distill.losses import compute_ce_loss, compute_jepa_loss, compute_topk_kl_loss
+from jepa_distill.losses import (
+    compute_ce_loss,
+    compute_jepa_infonce_loss,
+    compute_jepa_loss,
+    compute_topk_kl_loss,
+)
 
 
 def set_seed(seed: int) -> None:
@@ -213,6 +218,47 @@ def extract_solution_logits(
     return out
 
 
+class EmbeddingQueue:
+    """Tiny FIFO queue of detached normalized target embeddings for InfoNCE negatives."""
+
+    def __init__(self, max_size: int = 64) -> None:
+        self.max_size = max_size
+        self.buffer: torch.Tensor | None = None
+
+    def get(self) -> torch.Tensor | None:
+        return self.buffer
+
+    @torch.no_grad()
+    def enqueue(self, embs: torch.Tensor) -> None:
+        items = embs.detach().float().cpu()
+        if self.buffer is None:
+            self.buffer = items[-self.max_size :]
+        else:
+            self.buffer = torch.cat([self.buffer, items], dim=0)[-self.max_size :]
+
+
+def pool_target_embeddings(
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    last_idx: torch.Tensor,
+    pool_mode: str = "last",
+) -> torch.Tensor:
+    """Pool View-2 (Solution) hidden states: 'last' (<eos>) or 'mean' (excluding <eos>)."""
+    bsz = hidden_states.size(0)
+    if pool_mode == "last":
+        return hidden_states[torch.arange(bsz, device=hidden_states.device), last_idx]
+    if pool_mode == "mean":
+        # Exclude padding and the final <eos> token (which has zero LM gradient)
+        mask = attention_mask.clone().float()
+        for i in range(bsz):
+            eos_pos = int(last_idx[i].item())
+            if eos_pos > 0:
+                mask[i, eos_pos] = 0.0
+        denom = mask.sum(dim=1, keepdim=True).clamp(min=1.0)
+        return (hidden_states.float() * mask.unsqueeze(-1)).sum(dim=1) / denom
+    raise ValueError(f"Unsupported jepa_target_pool: {pool_mode}. Use 'last' or 'mean'.")
+
+
 def compute_and_backward_losses(
     model,
     batch: dict[str, torch.Tensor],
@@ -223,6 +269,10 @@ def compute_and_backward_losses(
     device: torch.device,
     grad_accum: int = 1,
     do_backward: bool = True,
+    jepa_loss_type: str = "cosine",
+    jepa_target_pool: str = "last",
+    jepa_temperature: float = 0.1,
+    jepa_queue: EmbeddingQueue | None = None,
 ) -> dict[str, float]:
     """Run forward passes and (optionally) sequential backward passes for low VRAM.
 
@@ -265,6 +315,7 @@ def compute_and_backward_losses(
         "kl_loss": kl_loss.item(),
         "jepa_loss": 0.0,
         "jepa_cos_sim": 0.0,
+        "jepa_neg_sim": 0.0,
         "pred_embed_std": 0.0,
         "target_embed_std": 0.0,
     }
@@ -290,13 +341,26 @@ def compute_and_backward_losses(
         # View 2 (stop-gradient): Solution -> target latent z_target
         with torch.no_grad():
             v2_out = model.model(input_ids=v2_ids, attention_mask=v2_mask, use_cache=False)
-            target_emb = v2_out.last_hidden_state[row_idx, v2_last]
+            target_emb = pool_target_embeddings(
+                v2_out.last_hidden_state, v2_mask, v2_last, pool_mode=jepa_target_pool
+            )
 
         # View 1 (with gradient): Question + [PRED]_1..k -> predicted latent z_hat
         v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
         pred_emb = v1_out.last_hidden_state[row_idx, v1_last]
 
-        jepa_loss, jepa_metrics = compute_jepa_loss(pred_emb, target_emb)
+        if jepa_loss_type == "cosine":
+            jepa_loss, jepa_metrics = compute_jepa_loss(pred_emb, target_emb)
+        elif jepa_loss_type == "infonce":
+            q_tensor = jepa_queue.get() if jepa_queue is not None else None
+            jepa_loss, jepa_metrics = compute_jepa_infonce_loss(
+                pred_emb, target_emb, neg_queue=q_tensor, temperature=jepa_temperature
+            )
+            if do_backward and jepa_queue is not None:
+                jepa_queue.enqueue(target_emb)
+        else:
+            raise ValueError(f"Unsupported jepa_loss_type: {jepa_loss_type}")
+
         total_val += jepa_weight * jepa_loss.item()
         metrics["jepa_loss"] = jepa_loss.item()
         metrics.update(jepa_metrics)
@@ -317,6 +381,10 @@ def evaluate_validation(
     kl_type: str,
     jepa_weight: float,
     device: torch.device,
+    jepa_loss_type: str = "cosine",
+    jepa_target_pool: str = "last",
+    jepa_temperature: float = 0.1,
+    jepa_queue: EmbeddingQueue | None = None,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -331,6 +399,10 @@ def evaluate_validation(
             jepa_weight=jepa_weight,
             device=device,
             do_backward=False,
+            jepa_loss_type=jepa_loss_type,
+            jepa_target_pool=jepa_target_pool,
+            jepa_temperature=jepa_temperature,
+            jepa_queue=jepa_queue,
         )
         for k, v in m.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -400,6 +472,14 @@ def train(cfg: dict) -> dict:
     temperature = float(cfg.get("temperature", 2.0))
     kl_type = str(cfg.get("kl_type", "forward"))
     jepa_weight = float(cfg.get("jepa_weight", 0.0))
+    jepa_loss_type = str(cfg.get("jepa_loss_type", "cosine"))
+    jepa_target_pool = str(cfg.get("jepa_target_pool", "last"))
+    jepa_temperature = float(cfg.get("jepa_temperature", 0.1))
+    jepa_queue = (
+        EmbeddingQueue(max_size=int(cfg.get("jepa_queue_size", 64)))
+        if (jepa_weight > 0.0 and jepa_loss_type == "infonce")
+        else None
+    )
 
     optimizer = build_optimizer(
         model=model,
@@ -431,7 +511,7 @@ def train(cfg: dict) -> dict:
         f"Training {cfg.get('run_name', output_dir.name)} | "
         f"train={len(train_ds)} val={len(val_ds)} | epochs={epochs} | "
         f"kd_alpha={kd_alpha} ({kl_type}, tau={temperature}) | "
-        f"jepa_weight={jepa_weight} (k={num_pred})"
+        f"jepa_weight={jepa_weight} ({jepa_loss_type}, pool={jepa_target_pool}, k={num_pred})"
     )
 
     model.train()
@@ -451,6 +531,10 @@ def train(cfg: dict) -> dict:
                 device=device,
                 grad_accum=grad_accum,
                 do_backward=True,
+                jepa_loss_type=jepa_loss_type,
+                jepa_target_pool=jepa_target_pool,
+                jepa_temperature=jepa_temperature,
+                jepa_queue=jepa_queue,
             )
 
             for k, v in m.items():
@@ -488,8 +572,8 @@ def train(cfg: dict) -> dict:
                         f"[ep {epoch} step {global_step}/{total_opt_steps}] "
                         f"tot={avg_m['total_loss']:.4f} ce={avg_m['ce_loss']:.4f} "
                         f"kl={avg_m['kl_loss']:.4f} jepa={avg_m['jepa_loss']:.4f} "
-                        f"cos={avg_m['jepa_cos_sim']:.3f} std={avg_m['pred_embed_std']:.3f} "
-                        f"vram={vram_gb:.2f}GB"
+                        f"pos={avg_m['jepa_cos_sim']:.3f} neg={avg_m['jepa_neg_sim']:.3f} "
+                        f"std={avg_m['pred_embed_std']:.3f} vram={vram_gb:.2f}GB"
                     )
                 accum_metrics = {}
                 accum_count = 0
@@ -502,6 +586,10 @@ def train(cfg: dict) -> dict:
             kl_type=kl_type,
             jepa_weight=jepa_weight,
             device=device,
+            jepa_loss_type=jepa_loss_type,
+            jepa_target_pool=jepa_target_pool,
+            jepa_temperature=jepa_temperature,
+            jepa_queue=jepa_queue,
         )
         val_row = {
             "type": "val",
@@ -514,7 +602,7 @@ def train(cfg: dict) -> dict:
         print(
             f"--> [VAL ep {epoch}] ce={val_m['ce_loss']:.4f} "
             f"kl={val_m['kl_loss']:.4f} jepa={val_m['jepa_loss']:.4f} "
-            f"cos={val_m['jepa_cos_sim']:.3f}"
+            f"pos={val_m['jepa_cos_sim']:.3f} neg={val_m['jepa_neg_sim']:.3f}"
         )
 
         # Save best model by validation generative CE (comparable across lambda=0 and lambda>0)

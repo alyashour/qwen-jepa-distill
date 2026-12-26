@@ -74,3 +74,17 @@
 3. When compressing a 4B teacher into a 344M student, why can Reverse KL behave differently from Forward KL?
 4. What would happen to $\mathcal{L}_{\text{JEPA}} = 1 - \cos(\hat{z}_y, z_y)$ if we trained *only* with $\mathcal{L}_{\text{JEPA}}$ and removed both `stop_gradient` and the LM loss?
 5. Why is Linear CKA needed instead of plain cosine similarity when comparing Student hidden states (`dim=1024`) to Teacher hidden states (`dim=2560`)?
+
+---
+
+## 6. Iteration 2 Addendum — Diagnostics & Anti-Collapse Fixes
+
+| Concept | Plain-English Meaning | Why It Matters Here |
+| :--- | :--- | :--- |
+| **`val_ce`** | Cross-entropy loss on held-out unseen validation solutions ($e^{\text{val\_ce}}$ = perplexity). | Tracks generalization & detects when training starts overfitting. |
+| **`<eos>` token** | Special End-of-Sequence token appended to every solution so the model knows when to stop generating. | Using only `<eos>` as the JEPA target makes it easy for the model to cheat with a generic "done" vector. |
+| **`Format Rate`** | % of generated test answers that properly include `#### <number>`. | Measures recovery of structured math output (jumped `0% -> 91%` from init to ep 10). |
+| **Soft JEPA Saturation** | When `cos_sim -> 0.999` (`jepa_loss -> 0.0008`) too early because both views converge to a generic shared direction. | Bad! Leaves near-zero JEPA gradient for later epochs (observed in Iteration 2, epochs 4–10). |
+| **Mean-Pooled Target** | Averaging hidden vectors across *all* solution tokens instead of only `<eos>`. | Forces the target embedding to encode the actual reasoning steps, not just "end of text". |
+| **InfoNCE (Contrastive)** | Pulls `(Question_i, Solution_i)` together while pushing `Question_i` away from other `Solution_j` in the batch. | Makes generic constant shortcuts impossible by requiring per-problem discrimination. |
+| **VICReg** | Variance + Invariance + Covariance regularization (LeCun et al.). | Non-contrastive anti-collapse: forces each dimension to keep variance $\ge 1$ and decorrelates dimensions. |
