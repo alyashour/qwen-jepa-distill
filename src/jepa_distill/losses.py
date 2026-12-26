@@ -1,0 +1,125 @@
+"""Loss functions for Standard KD (CE + Top-K Forward/Reverse KL) and LLM-JEPA."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+
+def compute_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Standard shifted causal next-token cross-entropy loss.
+
+    Prompt tokens and padding positions must be marked with -100 in `labels`.
+    """
+    shift_logits = logits[:, :-1, :].contiguous()
+    shift_labels = labels[:, 1:].contiguous()
+    return F.cross_entropy(
+        shift_logits.view(-1, shift_logits.size(-1)).float(),
+        shift_labels.view(-1),
+        ignore_index=-100,
+    )
+
+
+def compute_topk_kl_loss(
+    student_logits: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_teacher_logprobs: torch.Tensor,
+    mask: torch.Tensor,
+    temperature: float = 2.0,
+    kl_type: str = "forward",
+) -> torch.Tensor:
+    """Compute (K+1)-bucket Top-K Knowledge Distillation KL loss.
+
+    Args:
+        student_logits: [B, T, V] logits at positions predicting solution tokens.
+        topk_ids: [B, T, K] int64 indices of teacher's top-K tokens.
+        topk_teacher_logprobs: [B, T, K] teacher log_softmax probabilities at tau=1.
+        mask: [B, T] float/bool mask (1 for valid solution tokens, 0 for padding).
+        temperature: Softmax temperature tau >= 1.0 (gradients scaled by tau^2).
+        kl_type: "forward" for D_KL(P || Q) or "reverse" for D_KL(Q || P).
+
+    Math detail:
+        Both teacher and student are mapped to a (K+1)-way distribution consisting
+        of the teacher's Top-K tokens plus a single tail bucket holding all remaining
+        vocabulary probability mass. Scaling both (K+1) log-prob vectors by 1/tau
+        before softmax guarantees:
+          1. Student is penalized for putting probability mass outside Top-K.
+          2. KL == 0 identically whenever student_logits == teacher_logits (for any tau).
+          3. Non-negativity for both Forward and Reverse KL.
+    """
+    eps = 1e-7
+    tau = float(temperature)
+    if tau <= 0:
+        raise ValueError(f"temperature must be > 0, got {tau}")
+
+    # 1. Teacher (K+1)-bucket log-probabilities at tau=1 -> softened to tau
+    t_topk_log = topk_teacher_logprobs.float()
+    t_topk_prob = t_topk_log.exp()
+    t_tail_prob = (1.0 - t_topk_prob.sum(dim=-1, keepdim=True)).clamp(min=eps)
+    t_k1_log = torch.cat([t_topk_log, t_tail_prob.log()], dim=-1)
+    p_log = F.log_softmax(t_k1_log / tau, dim=-1)
+    p = p_log.exp()
+
+    # 2. Student (K+1)-bucket log-probabilities at tau=1 -> softened to tau
+    s_log_full = F.log_softmax(student_logits.float(), dim=-1)
+    s_topk_log = s_log_full.gather(dim=-1, index=topk_ids.long())
+    s_topk_prob = s_topk_log.exp()
+    s_tail_prob = (1.0 - s_topk_prob.sum(dim=-1, keepdim=True)).clamp(min=eps)
+    s_k1_log = torch.cat([s_topk_log, s_tail_prob.log()], dim=-1)
+    q_log = F.log_softmax(s_k1_log / tau, dim=-1)
+    q = q_log.exp()
+
+    # 3. Forward KL: sum_x P(x) * (log P(x) - log Q(x))
+    #    Reverse KL: sum_x Q(x) * (log Q(x) - log P(x))
+    if kl_type == "forward":
+        per_tok_kl = (p * (p_log - q_log)).sum(dim=-1)
+    elif kl_type == "reverse":
+        per_tok_kl = (q * (q_log - p_log)).sum(dim=-1)
+    else:
+        raise ValueError(f"Unsupported kl_type: {kl_type}. Use 'forward' or 'reverse'.")
+
+    # Clamp tiny floating-point negatives around 0
+    per_tok_kl = per_tok_kl.clamp(min=0.0) * (tau * tau)
+
+    mask_f = mask.float()
+    denom = mask_f.sum().clamp(min=1.0)
+    return (per_tok_kl * mask_f).sum() / denom
+
+
+def compute_jepa_loss(
+    pred_emb: torch.Tensor,
+    target_emb: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute LLM-JEPA cosine similarity loss with stop-gradient on target view.
+
+    Args:
+        pred_emb: [B, D] predicted latent from the last [PRED] token of View 1 (Question).
+        target_emb: [B, D] target latent from the last token of View 2 (Solution).
+
+    Returns:
+        loss: scalar tensor = mean(1 - cos(pred_emb, stop_grad(target_emb)))
+        metrics: dict with cosine similarity and batch embedding std (collapse monitor).
+    """
+    pred_f = pred_emb.float()
+    tgt_f = target_emb.detach().float()
+
+    cos_sim = F.cosine_similarity(pred_f, tgt_f, dim=-1)
+    loss = (1.0 - cos_sim).mean()
+
+    with torch.no_grad():
+        pred_std = (
+            pred_f.std(dim=0, unbiased=False).mean().item()
+            if pred_f.size(0) > 1
+            else pred_f.std().item()
+        )
+        tgt_std = (
+            tgt_f.std(dim=0, unbiased=False).mean().item()
+            if tgt_f.size(0) > 1
+            else tgt_f.std().item()
+        )
+        metrics = {
+            "jepa_cos_sim": cos_sim.mean().item(),
+            "pred_embed_std": pred_std,
+            "target_embed_std": tgt_std,
+        }
+    return loss, metrics
