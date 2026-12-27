@@ -126,3 +126,14 @@ A chronological engineering and scientific record of our iterations, changes, bu
 2. **Independently reproduced the *LLM-JEPA* paper's Cosine vs. InfoNCE finding:** Even though InfoNCE built the strongest discriminative latent geometry (highest CKA), pushing different math solutions to become mutually orthogonal (`neg -> 0.028`) **competed with the generative `lm_head`** (worse `val_ce = 1.2466` vs `1.2081` for Cosine-JEPA, and lower generative accuracy `8.0–8.9%` vs `11.1–11.6%`).
 3. **Why direct Cosine LLM-JEPA (`iter2_jepa_10ep`) beat InfoNCE for generation:** Cosine alignment gently aligns Question and Solution latents *without* tearing apart the shared token-generation geometry needed by `lm_head`.
 4. **Next high-leverage experiment (Iteration 4):** Move from the heavily lobotomized 12-layer student (`8–16%` accuracy) to a **higher-capacity student (`Qwen3-0.6B` unpruned, or `20/28` layers)** with **Cosine LLM-JEPA on mean-pooled non-`<eos>` targets** — where accuracies sit in the **35–65%** regime and the ID vs. OOD generalization gap between Standard KD and LLM-JEPA is much cleaner and higher-signal!
+
+---
+
+## Iteration 4 — Unpruned `Qwen3-0.6B` (6.7× Compression) + Mean-Pooled Cosine LLM-JEPA (Ready to Run, 2026-12-26)
+
+### Hypothesis & Controlled Changes
+- **Hypothesis:** Distilling `Qwen3-4B` into an **unpruned `Qwen3-0.6B`** (`596M` params, `6.7x` smaller than 4B) preserves arithmetic circuitry so accuracies land in the high-signal 35–65% range, and combining **Cosine LLM-JEPA** (no destructive InfoNCE repulsion) with **mean-pooled non-`<eos>` targets** (closing the `<eos>` shortcut) will yield clearer ID/OOD generalization gains over Standard KD.
+- **Changes:**
+  - Created `configs/iter4_qwen06b_kd.yaml` and `configs/iter4_qwen06b_jepa.yaml` (`student_init_path: Qwen/Qwen3-0.6B`, `epochs=4`, `batch_size=1`, `grad_accum_steps=16`, `lr=5e-5`, `jepa_loss_type=cosine`, `jepa_target_pool=mean`).
+  - Created `scripts/run_iter4.sh` (evaluates zero-shot `Qwen3-0.6B` baseline, trains both 4-epoch students, evaluates `best` & `last` on GSM8K/SVAMP/ASDiv, runs Linear CKA/probes, and updates summary/plots).
+- **Results:** *(Run `bash scripts/run_iter4.sh` to populate.)*
