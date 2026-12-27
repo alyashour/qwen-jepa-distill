@@ -14,6 +14,12 @@
 | `iter2_kd_10ep_last_asdiv` | asdiv | 1 | 11.60% | 78.4% | 2913.7 |
 | `iter2_kd_10ep_last_gsm8k` | gsm8k | 1 | 8.80% | 66.4% | 2811.2 |
 | `iter2_kd_10ep_last_svamp` | svamp | 1 | 14.40% | 80.8% | 3046.0 |
+| `iter3_jepa_infonce_10ep_best_asdiv` | asdiv | 1 | 10.40% | 67.6% | 3039.9 |
+| `iter3_jepa_infonce_10ep_best_gsm8k` | gsm8k | 1 | 4.00% | 57.2% | 2843.1 |
+| `iter3_jepa_infonce_10ep_best_svamp` | svamp | 1 | 9.60% | 64.4% | 3073.6 |
+| `iter3_jepa_infonce_10ep_last_asdiv` | asdiv | 1 | 7.20% | 79.6% | 3038.6 |
+| `iter3_jepa_infonce_10ep_last_gsm8k` | gsm8k | 1 | 6.80% | 70.4% | 2842.2 |
+| `iter3_jepa_infonce_10ep_last_svamp` | svamp | 1 | 12.80% | 78.4% | 3074.1 |
 | `jepa_100pct_asdiv` | asdiv | 1 | 5.20% | 52.4% | 1639.2 |
 | `jepa_100pct_gsm8k` | gsm8k | 1 | 2.40% | 38.0% | 1578.0 |
 | `jepa_100pct_rerank4_gsm8k` | gsm8k | 4 | 2.00% | 78.0% | 840.8 |
