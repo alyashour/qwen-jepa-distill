@@ -572,8 +572,9 @@ def train(cfg: dict) -> dict:
     )
     batch_size = int(cfg.get("batch_size", 2))
     grad_accum = int(cfg.get("grad_accum_steps", 8))
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    pin_mem = device.type == "cuda"
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn, pin_memory=pin_mem)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn, pin_memory=pin_mem)
 
     epochs = int(cfg.get("epochs", 3))
     lr = float(cfg.get("learning_rate", 1e-4))

@@ -17,7 +17,7 @@ jepa_weight: 0.5
 jepa_loss_type: cosine
 jepa_target_source: teacher
 num_pred_tokens: 2
-gradient_checkpointing: true
+gradient_checkpointing: false
 use_8bit_adam: true
 log_every: 50
 seed: 42
