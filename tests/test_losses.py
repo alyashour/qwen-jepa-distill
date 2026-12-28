@@ -260,3 +260,44 @@ def test_student_target_jepa_backward_compatibility():
     # Backbone called 3 times: LM forward + JEPA View 2 + JEPA View 1
     assert model.model.call_count == 3
     assert -1.0 <= metrics["jepa_cos_sim"] <= 1.0
+
+
+def test_teacher_target_mean_centering_removes_shared_direction():
+    torch.manual_seed(21)
+    vocab_size, student_dim, teacher_dim, k_top = 32, 16, 24, 4
+    model = _DummyCausalLM(vocab_size=vocab_size, hidden_size=student_dim)
+    jepa_proj = build_jepa_projection(student_dim, teacher_dim)
+    shared = torch.ones(teacher_dim) * 10.0
+    raw_targets = [shared + torch.randn(teacher_dim) * 0.5 for _ in range(16)]
+    mean_vec = torch.stack(raw_targets, dim=0).mean(dim=0)
+
+    assert compute_off_diag_cos_sim(raw_targets) > 0.95
+
+    collate = make_collate_fn(pad_token_id=0, pred_token_ids=[30, 31], jepa_target_source="teacher")
+    pred_buf: list[torch.Tensor] = []
+    tgt_buf: list[torch.Tensor] = []
+    for t in raw_targets:
+        rec = {
+            "prompt_ids": torch.tensor([1, 2, 3], dtype=torch.int32),
+            "solution_ids": torch.tensor([4, 5, 6], dtype=torch.int32),
+            "topk_ids": torch.randint(0, vocab_size, (3, k_top), dtype=torch.int32),
+            "topk_logprobs": F.log_softmax(torch.randn(3, k_top), dim=-1).to(torch.float16),
+            "teacher_s_emb": t.to(torch.float16),
+        }
+        batch = collate([rec])
+        compute_and_backward_losses(
+            model=model,
+            batch=batch,
+            kd_alpha=0.0,
+            temperature=2.0,
+            kl_type="reverse",
+            jepa_weight=0.5,
+            device=torch.device("cpu"),
+            do_backward=False,
+            jepa_loss_type="cosine",
+            jepa_target_source="teacher",
+            jepa_proj=jepa_proj,
+            collect_embeddings=(pred_buf, tgt_buf),
+            teacher_target_mean=mean_vec,
+        )
+    assert abs(compute_off_diag_cos_sim(tgt_buf)) < 0.1

@@ -16,6 +16,7 @@ kl_type: reverse
 jepa_weight: 0.5
 jepa_loss_type: cosine
 jepa_target_source: teacher
+jepa_center_target: true
 num_pred_tokens: 2
 gradient_checkpointing: false
 use_8bit_adam: true

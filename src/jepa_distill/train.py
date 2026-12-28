@@ -322,6 +322,7 @@ def compute_and_backward_losses(
     jepa_target_source: str = "student",
     jepa_proj: nn.Module | None = None,
     collect_embeddings: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None,
+    teacher_target_mean: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Run forward passes and (optionally) sequential backward passes for low VRAM.
 
@@ -391,6 +392,8 @@ def compute_and_backward_losses(
 
             # Skip student View 2 completely; use frozen cached teacher target
             target_emb = batch["teacher_s_emb"].to(device=device, dtype=torch.float32)
+            if teacher_target_mean is not None:
+                target_emb = target_emb - teacher_target_mean
 
             # View 1 (with gradient): Question + [PRED]_1..k -> project into teacher space
             v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
@@ -460,6 +463,7 @@ def evaluate_validation(
     jepa_queue: EmbeddingQueue | None = None,
     jepa_target_source: str = "student",
     jepa_proj: nn.Module | None = None,
+    teacher_target_mean: torch.Tensor | None = None,
 ) -> dict[str, float]:
     model.eval()
     if jepa_proj is not None:
@@ -485,6 +489,7 @@ def evaluate_validation(
             jepa_target_source=jepa_target_source,
             jepa_proj=jepa_proj,
             collect_embeddings=(val_pred_embs, val_target_embs),
+            teacher_target_mean=teacher_target_mean,
         )
         for k, v in m.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -588,7 +593,9 @@ def train(cfg: dict) -> dict:
         else None
     )
 
+    jepa_center_target = bool(cfg.get("jepa_center_target", False))
     jepa_proj: nn.Linear | None = None
+    teacher_target_mean: torch.Tensor | None = None
     if jepa_weight > 0.0 and jepa_target_source == "teacher":
         sample0 = train_ds[0]
         if "teacher_s_emb" not in sample0:
@@ -603,6 +610,11 @@ def train(cfg: dict) -> dict:
             device=device,
             dtype=dtype,
         )
+        if jepa_center_target:
+            teacher_target_mean = torch.stack(
+                [rec["teacher_s_emb"].float() for rec in train_ds], dim=0
+            ).mean(dim=0).to(device=device, dtype=torch.float32)
+            torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
 
     trainable_params = list(model.parameters())
     if jepa_proj is not None:
@@ -676,6 +688,7 @@ def train(cfg: dict) -> dict:
                 jepa_target_source=jepa_target_source,
                 jepa_proj=jepa_proj,
                 collect_embeddings=(accum_pred_embs, accum_target_embs),
+                teacher_target_mean=teacher_target_mean,
             )
 
             for k, v in m.items():
@@ -740,6 +753,7 @@ def train(cfg: dict) -> dict:
             jepa_queue=jepa_queue,
             jepa_target_source=jepa_target_source,
             jepa_proj=jepa_proj,
+            teacher_target_mean=teacher_target_mean,
         )
         val_row = {
             "type": "val",
