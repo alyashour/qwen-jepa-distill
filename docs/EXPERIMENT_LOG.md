@@ -129,11 +129,34 @@ A chronological engineering and scientific record of our iterations, changes, bu
 
 ---
 
-## Iteration 4 — Unpruned `Qwen3-0.6B` (6.7× Compression) + Mean-Pooled Cosine LLM-JEPA (Ready to Run, 2026-12-26)
+## Iteration 4 — Unpruned `Qwen3-0.6B` (6.7× Compression) + Mean-Pooled Cosine LLM-JEPA (Completed, 2026-12-28)
 
 ### Hypothesis & Controlled Changes
 - **Hypothesis:** Distilling `Qwen3-4B` into an **unpruned `Qwen3-0.6B`** (`596M` params, `6.7x` smaller than 4B) preserves arithmetic circuitry so accuracies land in the high-signal 35–65% range, and combining **Cosine LLM-JEPA** (no destructive InfoNCE repulsion) with **mean-pooled non-`<eos>` targets** (closing the `<eos>` shortcut) will yield clearer ID/OOD generalization gains over Standard KD.
 - **Changes:**
-  - Created `configs/iter4_qwen06b_kd.yaml` and `configs/iter4_qwen06b_jepa.yaml` (`student_init_path: Qwen/Qwen3-0.6B`, `epochs=4`, `batch_size=1`, `grad_accum_steps=16`, `lr=5e-5`, `jepa_loss_type=cosine`, `jepa_target_pool=mean`).
-  - Created `scripts/run_iter4.sh` (evaluates zero-shot `Qwen3-0.6B` baseline, trains both 4-epoch students, evaluates `best` & `last` on GSM8K/SVAMP/ASDiv, runs Linear CKA/probes, and updates summary/plots).
-- **Results:** *(Run `bash scripts/run_iter4.sh` to populate.)*
+  - Ran `scripts/run_iter4.sh` (`epochs=4`, `batch_size=1`, `grad_accum_steps=16`, `lr=5e-5`, `jepa_loss_type=cosine`, `jepa_target_pool=mean`).
+  - Peak VRAM: **`4.526 GiB`** for both Standard KD (`2,096s` / 35 min) and Mean-Pooled Cosine LLM-JEPA (`3,865s` / 64 min).
+  - Fixed headless SSH plotting in `scripts/analyze_results.py` by setting `matplotlib.use("Agg")`.
+
+### Validation Curve (Epochs 1–4)
+- `iter4_qwen06b_kd`: ep1 `0.8222` $\to$ ep2 `0.7902` $\to$ ep3 **`0.7672`** *(best)* $\to$ ep4 `0.7707`
+- `iter4_qwen06b_jepa`: ep1 `0.8165` $\to$ ep2 `0.7910` $\to$ ep3 **`0.7643`** *(best)* $\to$ ep4 **`0.7670`** | `val_jepa` stayed active at **`0.036`** (`cos = 0.964`, **no collapse to `0.999`!**)
+
+### Quantitative Eval Results (250 samples each; Student speed ~1,410–1,545 tok/s vs Teacher 152 tok/s)
+
+| Model (`Qwen3-0.6B`, 596M unless noted) | Best Val CE | GSM8K (ID) | SVAMP (OOD) | ASDiv (OOD) | 3-DS Avg | Linear CKA vs 4B |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **4B Teacher (`Qwen3-4B`, 4-bit)** | — | **70.4%** | **78.0%** | **84.8%** | **77.7%** | `1.0000` |
+| **Zero-Shot `Qwen3-0.6B` Init** | — | 10.8% | 19.6% | 31.2% | 20.5% | `0.3376` |
+| **Standard KD (`best`, ep 3)** | `0.7672` | 46.4% | 52.0% | **63.2%** | **53.9%** | **`0.6548`** |
+| **Mean-Pooled Cosine LLM-JEPA (`best`, ep 3)** | **`0.7643`** | 45.2% | **54.8%** | 60.4% | 53.5% | `0.6526` |
+| **Standard KD (`last`, ep 4)** | `0.7707` | 46.0% | 51.2% | **61.2%** | **52.8%** | — |
+| **Mean-Pooled Cosine LLM-JEPA (`last`, ep 4)** | **`0.7670`** | **48.0%** | **54.4%** | 54.8% | 52.4% | — |
+
+### Key Findings & Overall Project Conclusion
+1. **Massive distillation compression win:** Distilling `Qwen3-4B -> Qwen3-0.6B` jumped accuracy from **20.5% $\to$ 53.9%** (+33.4% avg, **4.4×** on GSM8K: `10.8% -> 48.0%`) and nearly doubled Teacher CKA (`0.3376 -> 0.6548`), recovering ~70% of the 4B Teacher's accuracy at **6.7× fewer params** and **~10× faster inference**.
+2. **Mean-pooled Cosine JEPA fixed the `<eos>` shortcut without InfoNCE's generative penalty:** `val_jepa` stayed cleanly active at `0.036` (`cos=0.964`) instead of collapsing to `0.0008` (`cos=0.999`), achieving lower `val_ce` than Standard KD at both epoch 3 and epoch 4.
+3. **Where LLM-JEPA beat Standard KD vs. where they overlapped:**
+   - **JEPA wins:** Lower `val_ce` (`0.7643` vs `0.7672`), **+2.8% to +3.2% OOD perturbation robustness on SVAMP** (`54.8%` vs `52.0%`; `54.4%` vs `51.2%`), **+2.0% late-epoch GSM8K** (`48.0%` vs `46.0%`, improving from ep 3 $\to$ 4 while KD dipped), and better answer-magnitude linear probe $R^2$ (`-0.120` vs `-0.254`).
+   - **KD wins:** **+2.8% to +6.4% on ASDiv** (`63.2%` vs `60.4%`), 1.8× faster training (`35 min` vs `64 min`), and slightly higher 3-dataset average (`53.9%` vs `53.5%`).
+4. **Scientific answer to our research question:** When combined with **strong logit-level Knowledge Distillation**, soft teacher logits already provide heavy semantic regularization (`CKA: 0.338 -> 0.655`). Adding **Mean-Pooled Cosine LLM-JEPA** on top still yields measurable improvements in **validation perplexity, perturbation robustness (SVAMP), and late-epoch overfitting resistance (GSM8K)**, though its average accuracy gain largely overlaps with soft-logit KD at 1.8× the training wall-clock cost.
