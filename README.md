@@ -1,6 +1,8 @@
 # Qwen3 Knowledge Distillation vs. LLM-JEPA Generalization Study
 
-A hands-on learning & research project comparing **Standard Token-Level Knowledge Distillation (KD)** against **Hybrid LLM-JEPA Knowledge Distillation** at identical student parameter counts on a single **8 GiB NVIDIA RTX 5060**.
+A hands-on learning & research project building on **[LLM-JEPA: Large Language Models Meet Joint Embedding Predictive Architectures](https://arxiv.org/abs/2509.14252)** (Huang, LeCun & Balestriero, 2025) and extending it to **Knowledge Distillation (KD)** — comparing standard token-level KD against Hybrid LLM-JEPA + KD at identical student parameter counts on a single **8 GiB NVIDIA RTX 5060**.
+
+> **Relation to prior work:** The *LLM-JEPA* paper demonstrated that adding a JEPA latent-prediction objective improves standard Supervised Fine-Tuning (SFT) on reasoning tasks like GSM8K. This project tests the open follow-up question: *does LLM-JEPA provide the same generalization boost when stacked on top of logit-level Knowledge Distillation from a larger teacher (`Qwen3-4B`)?*
 
 ## Executive Summary & Key Findings
 
