@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import yaml
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -18,6 +20,7 @@ from jepa_distill.losses import (
     compute_ce_loss,
     compute_jepa_infonce_loss,
     compute_jepa_loss,
+    compute_off_diag_cos_sim,
     compute_topk_kl_loss,
 )
 
@@ -115,8 +118,21 @@ class TeacherCacheDataset(Dataset):
         return self.records[idx]
 
 
-def make_collate_fn(pad_token_id: int, pred_token_ids: list[int]):
-    """Build a batch collator producing both LM/KD tensors and JEPA View 1/2 tensors."""
+def make_collate_fn(
+    pad_token_id: int,
+    pred_token_ids: list[int],
+    jepa_target_source: str = "student",
+):
+    """Build a batch collator producing LM/KD tensors and JEPA tensors.
+
+    When `jepa_target_source == "teacher"`, View 2 tensors (`v2_ids`, `v2_mask`,
+    `v2_last_idx`) are omitted and `teacher_s_emb` is required and stacked into
+    a `[B, D_teacher]` float tensor.
+    """
+    if jepa_target_source not in ("student", "teacher"):
+        raise ValueError(
+            f"Unsupported jepa_target_source: {jepa_target_source}. Use 'student' or 'teacher'."
+        )
 
     def collate(batch: list[dict]) -> dict[str, torch.Tensor]:
         bsz = len(batch)
@@ -145,20 +161,22 @@ def make_collate_fn(pad_token_id: int, pred_token_ids: list[int]):
         topk_logprobs = torch.zeros((bsz, max_sol, k_top), dtype=torch.float16)
         sol_mask = torch.zeros((bsz, max_sol), dtype=torch.float32)
 
-        # View 1 (Question + [PRED]_1..k) and View 2 (Solution) for LLM-JEPA
+        # View 1 (Question + [PRED]_1..k) for LLM-JEPA
         pred_t = torch.tensor(pred_token_ids, dtype=torch.long)
         v1_seqs = [torch.cat([rec["prompt_ids"].long(), pred_t], dim=0) for rec in batch]
-        v2_seqs = [rec["solution_ids"].long() for rec in batch]
         max_v1 = max(len(x) for x in v1_seqs)
-        max_v2 = max(len(x) for x in v2_seqs)
 
         v1_ids = torch.full((bsz, max_v1), pad_token_id, dtype=torch.long)
         v1_mask = torch.zeros((bsz, max_v1), dtype=torch.long)
         v1_last_idx = torch.zeros(bsz, dtype=torch.long)
 
-        v2_ids = torch.full((bsz, max_v2), pad_token_id, dtype=torch.long)
-        v2_mask = torch.zeros((bsz, max_v2), dtype=torch.long)
-        v2_last_idx = torch.zeros(bsz, dtype=torch.long)
+        include_v2 = jepa_target_source == "student"
+        if include_v2:
+            v2_seqs = [rec["solution_ids"].long() for rec in batch]
+            max_v2 = max(len(x) for x in v2_seqs)
+            v2_ids = torch.full((bsz, max_v2), pad_token_id, dtype=torch.long)
+            v2_mask = torch.zeros((bsz, max_v2), dtype=torch.long)
+            v2_last_idx = torch.zeros(bsz, dtype=torch.long)
 
         for i, rec in enumerate(batch):
             seq = full_seqs[i]
@@ -177,12 +195,13 @@ def make_collate_fn(pad_token_id: int, pred_token_ids: list[int]):
             v1_mask[i, : len(v1)] = 1
             v1_last_idx[i] = len(v1) - 1
 
-            v2 = v2_seqs[i]
-            v2_ids[i, : len(v2)] = v2
-            v2_mask[i, : len(v2)] = 1
-            v2_last_idx[i] = len(v2) - 1
+            if include_v2:
+                v2 = v2_seqs[i]
+                v2_ids[i, : len(v2)] = v2
+                v2_mask[i, : len(v2)] = 1
+                v2_last_idx[i] = len(v2) - 1
 
-        return {
+        collated: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
             "labels": labels,
@@ -194,12 +213,39 @@ def make_collate_fn(pad_token_id: int, pred_token_ids: list[int]):
             "v1_ids": v1_ids,
             "v1_mask": v1_mask,
             "v1_last_idx": v1_last_idx,
-            "v2_ids": v2_ids,
-            "v2_mask": v2_mask,
-            "v2_last_idx": v2_last_idx,
         }
 
+        if include_v2:
+            collated["v2_ids"] = v2_ids
+            collated["v2_mask"] = v2_mask
+            collated["v2_last_idx"] = v2_last_idx
+
+        has_teacher_emb = all("teacher_s_emb" in rec for rec in batch)
+        if has_teacher_emb:
+            collated["teacher_s_emb"] = torch.stack(
+                [rec["teacher_s_emb"].float() for rec in batch], dim=0
+            )
+        elif jepa_target_source == "teacher":
+            raise ValueError(
+                "jepa_target_source='teacher' requires 'teacher_s_emb' in every dataset record."
+            )
+
+        return collated
+
     return collate
+
+
+def build_jepa_projection(
+    student_hidden_dim: int,
+    teacher_hidden_dim: int,
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+) -> nn.Linear:
+    """Build a training-only bias-free linear projection into teacher hidden space."""
+    proj = nn.Linear(student_hidden_dim, teacher_hidden_dim, bias=False)
+    if device is not None or dtype is not None:
+        proj = proj.to(device=device, dtype=dtype)
+    return proj
 
 
 def extract_solution_logits(
@@ -273,6 +319,9 @@ def compute_and_backward_losses(
     jepa_target_pool: str = "last",
     jepa_temperature: float = 0.1,
     jepa_queue: EmbeddingQueue | None = None,
+    jepa_target_source: str = "student",
+    jepa_proj: nn.Module | None = None,
+    collect_embeddings: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None,
 ) -> dict[str, float]:
     """Run forward passes and (optionally) sequential backward passes for low VRAM.
 
@@ -325,41 +374,65 @@ def compute_and_backward_losses(
         (lm_kd_loss / grad_accum).backward()
     del out, ce_loss, kl_loss, lm_kd_loss
 
-    # 2. LLM-JEPA latent-space prediction pass (View 1 -> predict View 2)
+    # 2. LLM-JEPA latent-space prediction pass (View 1 -> student View 2 or frozen teacher target)
     if jepa_weight > 0.0:
         v1_ids = batch["v1_ids"].to(device)
         v1_mask = batch["v1_mask"].to(device)
         v1_last = batch["v1_last_idx"].to(device)
 
-        v2_ids = batch["v2_ids"].to(device)
-        v2_mask = batch["v2_mask"].to(device)
-        v2_last = batch["v2_last_idx"].to(device)
-
         bsz = v1_ids.size(0)
         row_idx = torch.arange(bsz, device=device)
 
-        # View 2 (stop-gradient): Solution -> target latent z_target
-        with torch.no_grad():
-            v2_out = model.model(input_ids=v2_ids, attention_mask=v2_mask, use_cache=False)
-            target_emb = pool_target_embeddings(
-                v2_out.last_hidden_state, v2_mask, v2_last, pool_mode=jepa_target_pool
+        if jepa_target_source == "teacher":
+            if jepa_proj is None:
+                raise ValueError("jepa_proj must be provided when jepa_target_source='teacher'.")
+            if "teacher_s_emb" not in batch:
+                raise ValueError("Batch is missing 'teacher_s_emb' for jepa_target_source='teacher'.")
+
+            # Skip student View 2 completely; use frozen cached teacher target
+            target_emb = batch["teacher_s_emb"].to(device=device, dtype=torch.float32)
+
+            # View 1 (with gradient): Question + [PRED]_1..k -> project into teacher space
+            v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
+            pred_emb = v1_out.last_hidden_state[row_idx, v1_last]
+            proj_dtype = next(jepa_proj.parameters()).dtype
+            pred_for_loss = jepa_proj(pred_emb.to(proj_dtype))
+        elif jepa_target_source == "student":
+            v2_ids = batch["v2_ids"].to(device)
+            v2_mask = batch["v2_mask"].to(device)
+            v2_last = batch["v2_last_idx"].to(device)
+
+            # View 2 (stop-gradient): Solution -> target latent z_target
+            with torch.no_grad():
+                v2_out = model.model(input_ids=v2_ids, attention_mask=v2_mask, use_cache=False)
+                target_emb = pool_target_embeddings(
+                    v2_out.last_hidden_state, v2_mask, v2_last, pool_mode=jepa_target_pool
+                )
+
+            # View 1 (with gradient): Question + [PRED]_1..k -> predicted latent z_hat
+            v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
+            pred_for_loss = v1_out.last_hidden_state[row_idx, v1_last]
+        else:
+            raise ValueError(
+                f"Unsupported jepa_target_source: {jepa_target_source}. Use 'student' or 'teacher'."
             )
 
-        # View 1 (with gradient): Question + [PRED]_1..k -> predicted latent z_hat
-        v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
-        pred_emb = v1_out.last_hidden_state[row_idx, v1_last]
-
         if jepa_loss_type == "cosine":
-            jepa_loss, jepa_metrics = compute_jepa_loss(pred_emb, target_emb)
+            jepa_loss, jepa_metrics = compute_jepa_loss(pred_for_loss, target_emb)
         elif jepa_loss_type == "infonce":
             q_tensor = jepa_queue.get() if jepa_queue is not None else None
             jepa_loss, jepa_metrics = compute_jepa_infonce_loss(
-                pred_emb, target_emb, neg_queue=q_tensor, temperature=jepa_temperature
+                pred_for_loss, target_emb, neg_queue=q_tensor, temperature=jepa_temperature
             )
             if do_backward and jepa_queue is not None:
                 jepa_queue.enqueue(target_emb)
         else:
             raise ValueError(f"Unsupported jepa_loss_type: {jepa_loss_type}")
+
+        if collect_embeddings is not None:
+            pred_buf, tgt_buf = collect_embeddings
+            pred_buf.append(F.normalize(pred_for_loss.detach().float(), dim=-1).cpu())
+            tgt_buf.append(F.normalize(target_emb.detach().float(), dim=-1).cpu())
 
         total_val += jepa_weight * jepa_loss.item()
         metrics["jepa_loss"] = jepa_loss.item()
@@ -385,9 +458,15 @@ def evaluate_validation(
     jepa_target_pool: str = "last",
     jepa_temperature: float = 0.1,
     jepa_queue: EmbeddingQueue | None = None,
+    jepa_target_source: str = "student",
+    jepa_proj: nn.Module | None = None,
 ) -> dict[str, float]:
     model.eval()
+    if jepa_proj is not None:
+        jepa_proj.eval()
     sums: dict[str, float] = {}
+    val_pred_embs: list[torch.Tensor] = []
+    val_target_embs: list[torch.Tensor] = []
     count = 0
     for batch in val_loader:
         m = compute_and_backward_losses(
@@ -403,20 +482,37 @@ def evaluate_validation(
             jepa_target_pool=jepa_target_pool,
             jepa_temperature=jepa_temperature,
             jepa_queue=jepa_queue,
+            jepa_target_source=jepa_target_source,
+            jepa_proj=jepa_proj,
+            collect_embeddings=(val_pred_embs, val_target_embs),
         )
         for k, v in m.items():
             sums[k] = sums.get(k, 0.0) + v
         count += 1
     model.train()
-    return {k: v / max(1, count) for k, v in sums.items()}
+    if jepa_proj is not None:
+        jepa_proj.train()
+    out = {k: v / max(1, count) for k, v in sums.items()}
+    out["pred_off_diag_sim"] = compute_off_diag_cos_sim(val_pred_embs)
+    out["teacher_off_diag_sim"] = compute_off_diag_cos_sim(val_target_embs)
+    return out
 
 
-def build_optimizer(model, lr: float, weight_decay: float, use_8bit_adam: bool):
+def build_optimizer(
+    model,
+    lr: float,
+    weight_decay: float,
+    use_8bit_adam: bool,
+    extra_params=None,
+):
+    params = list(model.parameters())
+    if extra_params is not None:
+        params.extend(extra_params)
     if use_8bit_adam and torch.cuda.is_available():
         import bitsandbytes as bnb
 
-        return bnb.optim.AdamW8bit(model.parameters(), lr=lr, weight_decay=weight_decay)
-    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        return bnb.optim.AdamW8bit(params, lr=lr, weight_decay=weight_decay)
+    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
 
 
 def train(cfg: dict) -> dict:
@@ -459,7 +555,21 @@ def train(cfg: dict) -> dict:
         seed=int(cfg.get("seed", 42)),
     )
 
-    collate_fn = make_collate_fn(tokenizer.pad_token_id, pred_token_ids)
+    jepa_weight = float(cfg.get("jepa_weight", 0.0))
+    jepa_loss_type = str(cfg.get("jepa_loss_type", "cosine"))
+    jepa_target_source = str(cfg.get("jepa_target_source", "student"))
+    if jepa_target_source not in ("student", "teacher"):
+        raise ValueError(
+            f"Unsupported jepa_target_source: {jepa_target_source}. Use 'student' or 'teacher'."
+        )
+    jepa_target_pool = str(cfg.get("jepa_target_pool", "last"))
+    jepa_temperature = float(cfg.get("jepa_temperature", 0.1))
+
+    collate_fn = make_collate_fn(
+        tokenizer.pad_token_id,
+        pred_token_ids,
+        jepa_target_source=jepa_target_source,
+    )
     batch_size = int(cfg.get("batch_size", 2))
     grad_accum = int(cfg.get("grad_accum_steps", 8))
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
@@ -471,21 +581,38 @@ def train(cfg: dict) -> dict:
     kd_alpha = float(cfg.get("kd_alpha", 0.5))
     temperature = float(cfg.get("temperature", 2.0))
     kl_type = str(cfg.get("kl_type", "forward"))
-    jepa_weight = float(cfg.get("jepa_weight", 0.0))
-    jepa_loss_type = str(cfg.get("jepa_loss_type", "cosine"))
-    jepa_target_pool = str(cfg.get("jepa_target_pool", "last"))
-    jepa_temperature = float(cfg.get("jepa_temperature", 0.1))
     jepa_queue = (
         EmbeddingQueue(max_size=int(cfg.get("jepa_queue_size", 64)))
         if (jepa_weight > 0.0 and jepa_loss_type == "infonce")
         else None
     )
 
+    jepa_proj: nn.Linear | None = None
+    if jepa_weight > 0.0 and jepa_target_source == "teacher":
+        sample0 = train_ds[0]
+        if "teacher_s_emb" not in sample0:
+            raise ValueError(
+                "jepa_target_source='teacher' requires 'teacher_s_emb' in teacher cache records."
+            )
+        teacher_hidden_dim = int(sample0["teacher_s_emb"].shape[-1])
+        student_hidden_dim = int(model.config.hidden_size)
+        jepa_proj = build_jepa_projection(
+            student_hidden_dim=student_hidden_dim,
+            teacher_hidden_dim=teacher_hidden_dim,
+            device=device,
+            dtype=dtype,
+        )
+
+    trainable_params = list(model.parameters())
+    if jepa_proj is not None:
+        trainable_params.extend(jepa_proj.parameters())
+
     optimizer = build_optimizer(
         model=model,
         lr=lr,
         weight_decay=weight_decay,
         use_8bit_adam=bool(cfg.get("use_8bit_adam", True)),
+        extra_params=jepa_proj.parameters() if jepa_proj is not None else None,
     )
 
     total_opt_steps = max(1, math.ceil(len(train_loader) / grad_accum) * epochs)
@@ -507,17 +634,27 @@ def train(cfg: dict) -> dict:
     global_step = 0
     start_time = time.time()
 
+    proj_desc = (
+        f", proj={jepa_proj.in_features}->{jepa_proj.out_features}(bias=False)"
+        if jepa_proj is not None
+        else ""
+    )
     print(
         f"Training {cfg.get('run_name', output_dir.name)} | "
         f"train={len(train_ds)} val={len(val_ds)} | epochs={epochs} | "
         f"kd_alpha={kd_alpha} ({kl_type}, tau={temperature}) | "
-        f"jepa_weight={jepa_weight} ({jepa_loss_type}, pool={jepa_target_pool}, k={num_pred})"
+        f"jepa_weight={jepa_weight} ({jepa_loss_type}, src={jepa_target_source}, "
+        f"pool={jepa_target_pool}, k={num_pred}{proj_desc})"
     )
 
     model.train()
+    if jepa_proj is not None:
+        jepa_proj.train()
     for epoch in range(1, epochs + 1):
         optimizer.zero_grad(set_to_none=True)
         accum_metrics: dict[str, float] = {}
+        accum_pred_embs: list[torch.Tensor] = []
+        accum_target_embs: list[torch.Tensor] = []
         accum_count = 0
 
         for step_idx, batch in enumerate(train_loader, start=1):
@@ -535,6 +672,9 @@ def train(cfg: dict) -> dict:
                 jepa_target_pool=jepa_target_pool,
                 jepa_temperature=jepa_temperature,
                 jepa_queue=jepa_queue,
+                jepa_target_source=jepa_target_source,
+                jepa_proj=jepa_proj,
+                collect_embeddings=(accum_pred_embs, accum_target_embs),
             )
 
             for k, v in m.items():
@@ -543,13 +683,15 @@ def train(cfg: dict) -> dict:
 
             is_update_step = (step_idx % grad_accum == 0) or (step_idx == len(train_loader))
             if is_update_step:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
 
                 avg_m = {k: v / accum_count for k, v in accum_metrics.items()}
+                avg_m["pred_off_diag_sim"] = compute_off_diag_cos_sim(accum_pred_embs)
+                avg_m["teacher_off_diag_sim"] = compute_off_diag_cos_sim(accum_target_embs)
                 vram_gb = (
                     torch.cuda.max_memory_allocated() / (1024**3)
                     if device.type == "cuda"
@@ -572,10 +714,15 @@ def train(cfg: dict) -> dict:
                         f"[ep {epoch} step {global_step}/{total_opt_steps}] "
                         f"tot={avg_m['total_loss']:.4f} ce={avg_m['ce_loss']:.4f} "
                         f"kl={avg_m['kl_loss']:.4f} jepa={avg_m['jepa_loss']:.4f} "
-                        f"pos={avg_m['jepa_cos_sim']:.3f} neg={avg_m['jepa_neg_sim']:.3f} "
+                        f"pos={avg_m['jepa_cos_sim']:.3f} "
+                        f"pred_off={avg_m['pred_off_diag_sim']:.3f} "
+                        f"tgt_off={avg_m['teacher_off_diag_sim']:.3f} "
+                        f"neg={avg_m['jepa_neg_sim']:.3f} "
                         f"std={avg_m['pred_embed_std']:.3f} vram={vram_gb:.2f}GB"
                     )
                 accum_metrics = {}
+                accum_pred_embs = []
+                accum_target_embs = []
                 accum_count = 0
 
         val_m = evaluate_validation(
@@ -590,6 +737,8 @@ def train(cfg: dict) -> dict:
             jepa_target_pool=jepa_target_pool,
             jepa_temperature=jepa_temperature,
             jepa_queue=jepa_queue,
+            jepa_target_source=jepa_target_source,
+            jepa_proj=jepa_proj,
         )
         val_row = {
             "type": "val",
@@ -602,7 +751,10 @@ def train(cfg: dict) -> dict:
         print(
             f"--> [VAL ep {epoch}] ce={val_m['ce_loss']:.4f} "
             f"kl={val_m['kl_loss']:.4f} jepa={val_m['jepa_loss']:.4f} "
-            f"pos={val_m['jepa_cos_sim']:.3f} neg={val_m['jepa_neg_sim']:.3f}"
+            f"pos={val_m['jepa_cos_sim']:.3f} "
+            f"pred_off={val_m['pred_off_diag_sim']:.3f} "
+            f"tgt_off={val_m['teacher_off_diag_sim']:.3f} "
+            f"neg={val_m['jepa_neg_sim']:.3f}"
         )
 
         # Save best model by validation generative CE (comparable across lambda=0 and lambda>0)
@@ -613,6 +765,8 @@ def train(cfg: dict) -> dict:
             model.save_pretrained(best_dir)
             tokenizer.save_pretrained(best_dir)
             (best_dir / "pred_token_ids.json").write_text(json.dumps(pred_token_ids))
+            if jepa_proj is not None:
+                torch.save(jepa_proj.state_dict(), output_dir / "jepa_proj_best.pt")
 
     # Also save final-epoch checkpoint to inspect late-epoch overfitting behavior
     last_dir = output_dir / "last"
@@ -620,6 +774,8 @@ def train(cfg: dict) -> dict:
     model.save_pretrained(last_dir)
     tokenizer.save_pretrained(last_dir)
     (last_dir / "pred_token_ids.json").write_text(json.dumps(pred_token_ids))
+    if jepa_proj is not None:
+        torch.save(jepa_proj.state_dict(), output_dir / "jepa_proj.pt")
 
     summary = {
         "run_name": cfg.get("run_name", output_dir.name),

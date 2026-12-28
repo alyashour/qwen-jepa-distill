@@ -193,3 +193,43 @@ Before launching multi-hour caching or sweeps, we will run a fast end-to-end smo
 ### Manual Verification
 - Inspect sample generated math solutions side-by-side (`Teacher` vs. `Standard KD` vs. `LLM-JEPA KD`) on GSM8K and SVAMP to qualitatively see reasoning differences.
 - Review the generated plots in `results/plots/` and confirm the findings answer the research question clearly.
+
+---
+
+## Iteration 5 Exploration Plan: Frozen Teacher-Target JEPA (Option A)
+
+### Direction Summary
+Instead of having `Qwen3-0.6B` predict its **own** pooled solution embedding (Iteration 4), `Qwen3-0.6B` reads `Question + [PRED]_1 [PRED]_2`, passes the resulting hidden state through a training-only linear projection layer, and predicts the **frozen `Qwen3-4B` teacher's** cached `teacher_s_emb` (`last_hidden[-1]`, dim `2560`).
+
+### Additions
+- **Training-only projection head:** Add a single trainable `nn.Linear(1024, 2560, bias=False)` mapping student `pred_emb` (`Qwen3-0.6B` hidden dim `1024`) into teacher hidden space (`Qwen3-4B` hidden dim `2560`).
+  - **Why `bias=False` and linear (not an MLP):** With a frozen teacher target, the projection head cannot collapse the target, but it could still cheat in two ways:
+    1. A **bias term** can learn to point in the average direction of all `teacher_s_emb` vectors and dominate the output, giving high cosine similarity while mostly ignoring `pred_emb` and starving the student backbone of gradient.
+    2. A **deep/nonlinear MLP** can absorb too much of the question-to-solution transformation on its own instead of pushing that computation into `Qwen3-0.6B`'s transformer layers.
+  - **Why keep it learnable at all:** Aside from the dimension mismatch (`1024` vs. `2560`), `Qwen3-0.6B` and `Qwen3-4B` have independently trained coordinate bases. A bias-free linear map aligns those bases while forcing all problem-specific information to come from `pred_emb`.
+- **Optimizer registration:** Include the projection head's parameters in `build_optimizer` alongside `model.parameters()`. Drop the projection head at inference time.
+- **Teacher target batching (`make_collate_fn`):** Stack `rec["teacher_s_emb"]` into `batch["teacher_s_emb"]` (shape `[B, 2560]`).
+- **New experiment config:** Create `configs/iter5_qwen06b_teacher_jepa.yaml` mirroring `configs/iter4_qwen06b_jepa.yaml` (same `epochs`, `learning_rate`, `kd_alpha`, `jepa_weight`, `num_pred_tokens`, and `seed`) for an apples-to-apples comparison.
+- **Sanity check metrics during training:** Log both positive cosine similarity (`pos_sim`) and **off-diagonal cosine similarity** (`off_diag_sim`, average similarity between `pred_proj` for *different* problems in a batch, plus the same statistic on `teacher_s_emb`).
+  - If `pos_sim` is high **and** `off_diag_sim` is nearly as high, the projection head is effectively predicting the average teacher vector regardless of the question (or `teacher_s_emb` itself has low variance across problems).
+
+### Changes
+- **JEPA target source (`compute_and_backward_losses` in `src/jepa_distill/train.py`):** Replace the student View 2 forward pass with the pre-cached `batch["teacher_s_emb"]` from `Qwen3-4B` (already saved by `src/jepa_distill/teacher_cache.py`).
+- **Prediction path:** Pass `pred_emb` (`v1_out.last_hidden_state[row_idx, v1_last]`) through the `nn.Linear(1024, 2560, bias=False)` projection head before calling `compute_jepa_loss(pred_proj, teacher_s_emb)`.
+- **Target semantics (Option A first):** Reuse the already-cached `teacher_s_emb` (`last_hidden[-1]` from `Question + Solution`) with zero re-caching required. Only revisit `teacher_cache.py` (standalone `Solution`, mean/final-step pooling, or multi-step/trajectory targets) if diagnostics show `<eos>` is too blurry.
+
+### Removals
+- **Student View 2 forward pass:** Stop running `v2_ids` / `v2_mask` through `model.model` inside `torch.no_grad()` every training step (cuts roughly half of the extra JEPA compute overhead).
+- **Mean-pooling as a collapse fix:** `pool_target_embeddings(..., pool_mode="mean")` is no longer required because the frozen teacher target cannot be reshaped by the student to cheat.
+- **View 2 tensors in the training loop:** Drop `v2_ids`, `v2_mask`, and `v2_last_idx` from Option A training batches.
+- **Contrastive queue / InfoNCE:** Not needed for this initial Option A test.
+
+### What Stays the Same
+- Same `Qwen3-0.6B` backbone, exact same inference parameter count and speed (projection head and `[PRED]` tokens are unused during greedy generation).
+- Same `(1 - kd_alpha) * CE + kd_alpha * ReverseKL` loss (`kd_alpha: 0.5`, `temperature: 2.0`) with sequential backward passes.
+- Same `Question + [PRED]_1 [PRED]_2` View 1 input using existing reserved Qwen3 tokens.
+- Same evaluation suite: GSM8K (ID), SVAMP (OOD), ASDiv (OOD), validation CE, and Linear CKA vs. `Qwen3-4B`.
+
+### Post-Run Decision Gate
+1. Check whether `pos_sim` rises **above** `off_diag_sim` while `val_ce` improves and Linear CKA beats Standard KD (`0.6548`).
+2. Check whether `teacher_s_emb` varies meaningfully across different math problems (if random-pair cosine similarity of `teacher_s_emb` is already very high, move from Option A to a richer teacher target such as final-step/mean pooling or per-step trajectory targets).

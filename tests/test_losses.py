@@ -1,13 +1,23 @@
 """Unit tests for CE, Top-K Forward/Reverse KL, and LLM-JEPA stop-gradient losses."""
 
+import types
+
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from jepa_distill.losses import (
     compute_ce_loss,
     compute_jepa_infonce_loss,
     compute_jepa_loss,
+    compute_off_diag_cos_sim,
     compute_topk_kl_loss,
+)
+from jepa_distill.train import (
+    build_jepa_projection,
+    build_optimizer,
+    compute_and_backward_losses,
+    make_collate_fn,
 )
 
 
@@ -98,3 +108,155 @@ def test_jepa_infonce_penalizes_collapsed_constant_vectors():
     assert good_loss.item() < 0.1
     assert pred.grad is not None and target.grad is None
     assert m_good["jepa_cos_sim"] > m_good["jepa_neg_sim"] + 0.5
+
+
+class _DummyBackbone(nn.Module):
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, hidden_size)
+        self.proj = nn.Linear(hidden_size, hidden_size)
+        self.call_count = 0
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        self.call_count += 1
+        h = self.proj(self.embed(input_ids))
+        return types.SimpleNamespace(last_hidden_state=h)
+
+
+class _DummyCausalLM(nn.Module):
+    def __init__(self, vocab_size: int = 32, hidden_size: int = 16) -> None:
+        super().__init__()
+        self.config = types.SimpleNamespace(hidden_size=hidden_size)
+        self.model = _DummyBackbone(vocab_size, hidden_size)
+        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+
+    def forward(self, input_ids, attention_mask=None, use_cache=False):
+        h = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache).last_hidden_state
+        return types.SimpleNamespace(logits=self.lm_head(h))
+
+
+def test_teacher_target_jepa_gradients_and_bias_free_projection():
+    torch.manual_seed(11)
+    vocab_size, student_dim, teacher_dim, k_top = 32, 16, 24, 4
+    model = _DummyCausalLM(vocab_size=vocab_size, hidden_size=student_dim)
+    jepa_proj = build_jepa_projection(student_dim, teacher_dim)
+    assert jepa_proj.bias is None, "Teacher JEPA projection head must have bias=False!"
+
+    opt = build_optimizer(model, lr=1e-3, weight_decay=0.0, use_8bit_adam=False, extra_params=jepa_proj.parameters())
+    opt_param_ids = {id(p) for group in opt.param_groups for p in group["params"]}
+    assert id(jepa_proj.weight) in opt_param_ids
+
+    rec = {
+        "prompt_ids": torch.tensor([1, 2, 3], dtype=torch.int32),
+        "solution_ids": torch.tensor([4, 5, 6], dtype=torch.int32),
+        "topk_ids": torch.randint(0, vocab_size, (3, k_top), dtype=torch.int32),
+        "topk_logprobs": F.log_softmax(torch.randn(3, k_top), dim=-1).to(torch.float16),
+        "teacher_s_emb": torch.randn(teacher_dim, dtype=torch.float16),
+    }
+    collate = make_collate_fn(pad_token_id=0, pred_token_ids=[30, 31], jepa_target_source="teacher")
+    batch = collate([rec])
+
+    assert "teacher_s_emb" in batch and batch["teacher_s_emb"].shape == (1, teacher_dim)
+    assert batch["teacher_s_emb"].dtype == torch.float32
+    assert not batch["teacher_s_emb"].requires_grad
+    assert "v2_ids" not in batch and "v2_mask" not in batch and "v2_last_idx" not in batch
+
+    pred_buf: list[torch.Tensor] = []
+    tgt_buf: list[torch.Tensor] = []
+    metrics = compute_and_backward_losses(
+        model=model,
+        batch=batch,
+        kd_alpha=0.0,
+        temperature=2.0,
+        kl_type="reverse",
+        jepa_weight=0.5,
+        device=torch.device("cpu"),
+        grad_accum=1,
+        do_backward=True,
+        jepa_loss_type="cosine",
+        jepa_target_source="teacher",
+        jepa_proj=jepa_proj,
+        collect_embeddings=(pred_buf, tgt_buf),
+    )
+
+    # Backbone called once for LM forward and once for JEPA View 1 (never for View 2)
+    assert model.model.call_count == 2
+    assert jepa_proj.weight.grad is not None and jepa_proj.weight.grad.abs().sum().item() > 0
+    assert model.model.proj.weight.grad is not None and model.model.proj.weight.grad.abs().sum().item() > 0
+    assert batch["teacher_s_emb"].grad is None
+    assert -1.0 <= metrics["jepa_cos_sim"] <= 1.0
+    assert len(pred_buf) == 1 and pred_buf[0].shape == (1, teacher_dim)
+    assert len(tgt_buf) == 1 and tgt_buf[0].shape == (1, teacher_dim)
+
+    # Pure JEPA gradient check on student View 1 path (without CE/KL)
+    model.zero_grad(set_to_none=True)
+    jepa_proj.zero_grad(set_to_none=True)
+    pred_emb = model.model(input_ids=batch["v1_ids"], attention_mask=batch["v1_mask"]).last_hidden_state[:, -1]
+    pred_proj = jepa_proj(pred_emb)
+    jepa_loss, _ = compute_jepa_loss(pred_proj, batch["teacher_s_emb"])
+    jepa_loss.backward()
+    assert model.model.proj.weight.grad is not None and model.model.proj.weight.grad.abs().sum().item() > 0
+    assert jepa_proj.weight.grad is not None and jepa_proj.weight.grad.abs().sum().item() > 0
+    assert batch["teacher_s_emb"].grad is None
+
+
+def test_off_diag_cos_sim_over_batch_size_one_vectors():
+    # Edge cases: empty or single vector -> 0.0
+    assert compute_off_diag_cos_sim([]) == 0.0
+    assert compute_off_diag_cos_sim([torch.randn(1, 8)]) == 0.0
+
+    # Collapsed identical vectors across batch_size=1 micro-batches -> 1.0
+    v = torch.tensor([[1.0, 2.0, -1.0, 0.5]])
+    collapsed = [v.clone() for _ in range(16)]
+    assert abs(compute_off_diag_cos_sim(collapsed) - 1.0) < 1e-5
+
+    # Orthogonal unit vectors -> 0.0
+    eye_vecs = [torch.eye(8)[i : i + 1] for i in range(8)]
+    assert abs(compute_off_diag_cos_sim(eye_vecs)) < 1e-6
+
+    # Opposite pair -> -1.0
+    assert abs(compute_off_diag_cos_sim([torch.tensor([[1.0, 0.0]]), torch.tensor([[-1.0, 0.0]])]) - (-1.0)) < 1e-6
+
+    # Random batch_size=1 list matches explicit pairwise matrix off-diagonal mean
+    torch.manual_seed(99)
+    vecs = [torch.randn(1, 32) for _ in range(16)]
+    fast_val = compute_off_diag_cos_sim(vecs)
+
+    mat = F.normalize(torch.cat(vecs, dim=0).float(), dim=-1)
+    sim = mat @ mat.T
+    off_mask = ~torch.eye(16, dtype=torch.bool)
+    ref_val = sim[off_mask].mean().item()
+    assert abs(fast_val - ref_val) < 1e-5
+
+
+def test_student_target_jepa_backward_compatibility():
+    torch.manual_seed(12)
+    vocab_size, student_dim, k_top = 32, 16, 4
+    model = _DummyCausalLM(vocab_size=vocab_size, hidden_size=student_dim)
+    rec = {
+        "prompt_ids": torch.tensor([1, 2, 3], dtype=torch.int32),
+        "solution_ids": torch.tensor([4, 5, 6], dtype=torch.int32),
+        "topk_ids": torch.randint(0, vocab_size, (3, k_top), dtype=torch.int32),
+        "topk_logprobs": F.log_softmax(torch.randn(3, k_top), dim=-1).to(torch.float16),
+    }
+    collate = make_collate_fn(pad_token_id=0, pred_token_ids=[30, 31])
+    batch = collate([rec])
+    assert "v2_ids" in batch and "v2_mask" in batch and "v2_last_idx" in batch
+    assert "teacher_s_emb" not in batch
+
+    metrics = compute_and_backward_losses(
+        model=model,
+        batch=batch,
+        kd_alpha=0.0,
+        temperature=2.0,
+        kl_type="reverse",
+        jepa_weight=0.5,
+        device=torch.device("cpu"),
+        grad_accum=1,
+        do_backward=True,
+        jepa_loss_type="cosine",
+        jepa_target_pool="mean",
+    )
+    # Backbone called 3 times: LM forward + JEPA View 2 + JEPA View 1
+    assert model.model.call_count == 3
+    assert -1.0 <= metrics["jepa_cos_sim"] <= 1.0

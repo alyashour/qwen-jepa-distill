@@ -183,3 +183,32 @@ def compute_jepa_infonce_loss(
             "target_embed_std": tgt_std,
         }
     return loss, metrics
+
+
+def compute_off_diag_cos_sim(
+    embeddings: torch.Tensor | list[torch.Tensor],
+) -> float:
+    """Compute mean pairwise cosine similarity over off-diagonal pairs (i != j).
+
+    Accepts either a [N, D] tensor or a list of [B_i, D] / [D] tensors (such as
+    micro-batches of size 1 accumulated across a gradient accumulation window).
+    Returns 0.0 when fewer than 2 vectors are provided.
+    """
+    if isinstance(embeddings, list):
+        if not embeddings:
+            return 0.0
+        parts = [e.unsqueeze(0) if e.ndim == 1 else e for e in embeddings]
+        embs = torch.cat(parts, dim=0)
+    else:
+        embs = embeddings.unsqueeze(0) if embeddings.ndim == 1 else embeddings
+
+    n = embs.size(0)
+    if n < 2:
+        return 0.0
+
+    with torch.no_grad():
+        normed = F.normalize(embs.detach().float(), dim=-1)
+        sum_vec = normed.sum(dim=0)
+        total_pair_sum = float(torch.dot(sum_vec, sum_vec).item())
+        diag_sum = float((normed * normed).sum().item())
+        return (total_pair_sum - diag_sum) / float(n * (n - 1))
