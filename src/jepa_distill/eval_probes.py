@@ -16,6 +16,7 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from jepa_distill.data import format_prompt
+from jepa_distill.vocab_prune import load_tokenizer_with_remap
 
 
 def linear_cka(x: np.ndarray, y: np.ndarray) -> float:
@@ -47,7 +48,7 @@ def extract_question_embeddings(
         if (device == "cuda" and torch.cuda.is_bf16_supported())
         else torch.float32
     )
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    tokenizer = load_tokenizer_with_remap(model_path)
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype).to(device)
     model.eval()
 

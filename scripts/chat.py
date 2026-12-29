@@ -9,6 +9,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from jepa_distill.data import format_prompt
+from jepa_distill.vocab_prune import load_tokenizer_with_remap
 
 
 def pick_device() -> tuple[torch.device, torch.dtype]:
@@ -21,9 +22,7 @@ def pick_device() -> tuple[torch.device, torch.dtype]:
 
 
 def load_model(path: str, device: torch.device, dtype: torch.dtype):
-    tok = AutoTokenizer.from_pretrained(path)
-    if tok.pad_token_id is None:
-        tok.pad_token_id = tok.eos_token_id
+    tok = load_tokenizer_with_remap(path)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).to(device).eval()
     return model, tok
 

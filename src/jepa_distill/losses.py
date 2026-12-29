@@ -35,6 +35,7 @@ def compute_topk_kl_loss(
     mask: torch.Tensor,
     temperature: float = 2.0,
     kl_type: str = "forward",
+    topk_valid_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute (K+1)-bucket Top-K Knowledge Distillation KL loss.
 
@@ -45,15 +46,8 @@ def compute_topk_kl_loss(
         mask: [B, T] float/bool mask (1 for valid solution tokens, 0 for padding).
         temperature: Softmax temperature tau >= 1.0 (gradients scaled by tau^2).
         kl_type: "forward" for D_KL(P || Q) or "reverse" for D_KL(Q || P).
-
-    Math detail:
-        Both teacher and student are mapped to a (K+1)-way distribution consisting
-        of the teacher's Top-K tokens plus a single tail bucket holding all remaining
-        vocabulary probability mass. Scaling both (K+1) log-prob vectors by 1/tau
-        before softmax guarantees:
-          1. Student is penalized for putting probability mass outside Top-K.
-          2. KL == 0 identically whenever student_logits == teacher_logits (for any tau).
-          3. Non-negativity for both Forward and Reverse KL.
+        topk_valid_mask: Optional [B, T, K] mask (1 for kept vocab tokens, 0 for pruned
+            teacher tokens whose probability mass folds into the (K+1) tail bucket).
     """
     eps = 1e-7
     tau = float(temperature)
@@ -63,8 +57,14 @@ def compute_topk_kl_loss(
     # 1. Teacher (K+1)-bucket log-probabilities at tau=1 -> softened to tau
     t_topk_log = topk_teacher_logprobs.float()
     t_topk_prob = t_topk_log.exp()
+    if topk_valid_mask is not None:
+        v = topk_valid_mask.float()
+        t_topk_prob = t_topk_prob * v
     t_tail_prob = (1.0 - t_topk_prob.sum(dim=-1, keepdim=True)).clamp(min=eps)
     t_k1_log = torch.cat([t_topk_log, t_tail_prob.log()], dim=-1)
+    if topk_valid_mask is not None:
+        k1_valid = torch.cat([topk_valid_mask.bool(), torch.ones_like(t_tail_prob, dtype=torch.bool)], dim=-1)
+        t_k1_log = t_k1_log.masked_fill(~k1_valid, -1e9)
     p_log = F.log_softmax(t_k1_log / tau, dim=-1)
     p = p_log.exp()
 
@@ -72,19 +72,32 @@ def compute_topk_kl_loss(
     s_log_full = F.log_softmax(student_logits.float(), dim=-1)
     s_topk_log = s_log_full.gather(dim=-1, index=topk_ids.long())
     s_topk_prob = s_topk_log.exp()
+    if topk_valid_mask is not None:
+        s_topk_prob = s_topk_prob * v
     s_tail_prob = (1.0 - s_topk_prob.sum(dim=-1, keepdim=True)).clamp(min=eps)
     s_k1_log = torch.cat([s_topk_log, s_tail_prob.log()], dim=-1)
+    if topk_valid_mask is not None:
+        s_k1_log = s_k1_log.masked_fill(~k1_valid, -1e9)
     q_log = F.log_softmax(s_k1_log / tau, dim=-1)
     q = q_log.exp()
 
     # 3. Forward KL: sum_x P(x) * (log P(x) - log Q(x))
     #    Reverse KL: sum_x Q(x) * (log Q(x) - log P(x))
-    if kl_type == "forward":
-        per_tok_kl = (p * (p_log - q_log)).sum(dim=-1)
-    elif kl_type == "reverse":
-        per_tok_kl = (q * (q_log - p_log)).sum(dim=-1)
+    if topk_valid_mask is not None:
+        if kl_type == "forward":
+            terms = torch.where(k1_valid, p * (p_log - q_log), torch.zeros_like(p))
+        elif kl_type == "reverse":
+            terms = torch.where(k1_valid, q * (q_log - p_log), torch.zeros_like(q))
+        else:
+            raise ValueError(f"Unsupported kl_type: {kl_type}. Use 'forward' or 'reverse'.")
+        per_tok_kl = terms.sum(dim=-1)
     else:
-        raise ValueError(f"Unsupported kl_type: {kl_type}. Use 'forward' or 'reverse'.")
+        if kl_type == "forward":
+            per_tok_kl = (p * (p_log - q_log)).sum(dim=-1)
+        elif kl_type == "reverse":
+            per_tok_kl = (q * (q_log - p_log)).sum(dim=-1)
+        else:
+            raise ValueError(f"Unsupported kl_type: {kl_type}. Use 'forward' or 'reverse'.")
 
     # Clamp tiny floating-point negatives around 0
     per_tok_kl = per_tok_kl.clamp(min=0.0) * (tau * tau)

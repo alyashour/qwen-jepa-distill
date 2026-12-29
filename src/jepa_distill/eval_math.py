@@ -19,12 +19,11 @@ from jepa_distill.data import (
     load_math_dataset,
 )
 from jepa_distill.train import get_pred_token_ids
+from jepa_distill.vocab_prune import load_tokenizer_with_remap
 
 
 def load_eval_model(model_path: str, load_in_4bit: bool = False):
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer = load_tokenizer_with_remap(model_path)
     tokenizer.padding_side = "left"
 
     if load_in_4bit:

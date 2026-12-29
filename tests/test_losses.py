@@ -20,6 +20,7 @@ from jepa_distill.train import (
     fit_teacher_pca,
     make_collate_fn,
 )
+from jepa_distill.vocab_prune import VocabMap
 
 
 def test_ce_loss_ignores_prompt_tokens():
@@ -431,3 +432,40 @@ def test_fit_teacher_pca_and_student_mid_layer_isolation():
     )
     assert jepa_proj.weight.grad is not None and jepa_proj.weight.grad.abs().sum().item() > 0
     assert model.model.layer1.weight.grad is not None and model.model.layer1.weight.grad.abs().sum().item() > 0
+
+
+def test_vocab_map_and_masked_topk_kl_no_nan_or_double_count():
+    torch.manual_seed(55)
+    # Original vocab=64, keep 16 tokens (every 4th)
+    kept = list(range(0, 64, 4))
+    vmap = VocabMap(orig_vocab_size=64, new_to_old=kept, fallback_new_id=0)
+
+    ids = torch.tensor([[0, 4, 5, 12]])  # 5 is pruned -> fallback 0
+    assert vmap.remap_input_ids(ids).tolist() == [[0, 1, 0, 3]]
+
+    labels = torch.tensor([[-100, 4, 5, 12]])  # 5 is pruned -> -100
+    assert vmap.remap_labels(labels).tolist() == [[-100, 1, -100, 3]]
+
+    topk_old = torch.tensor([[[0, 4, 5, 7]]])  # 5 and 7 are pruned
+    safe_new, valid = vmap.remap_topk(topk_old)
+    assert safe_new.tolist() == [[[0, 1, 0, 0]]]
+    assert valid.tolist() == [[[1.0, 1.0, 0.0, 0.0]]]
+
+    # Masked Top-K KL is finite and non-negative for both forward and reverse KL
+    s_logits = torch.randn(1, 1, 16, requires_grad=True)
+    t_logprobs = F.log_softmax(torch.randn(1, 1, 64), dim=-1).gather(-1, topk_old)
+    mask = torch.ones(1, 1)
+    for kl_type in ("forward", "reverse"):
+        kl = compute_topk_kl_loss(
+            student_logits=s_logits,
+            topk_ids=safe_new,
+            topk_teacher_logprobs=t_logprobs,
+            mask=mask,
+            temperature=2.0,
+            kl_type=kl_type,
+            topk_valid_mask=valid,
+        )
+        assert torch.isfinite(kl) and kl.item() >= 0.0
+        kl.backward()
+        assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
+        s_logits.grad = None

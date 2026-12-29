@@ -23,6 +23,12 @@ from jepa_distill.losses import (
     compute_off_diag_cos_sim,
     compute_topk_kl_loss,
 )
+from jepa_distill.vocab_prune import (
+    VocabMap,
+    copy_vocab_map_if_present,
+    load_tokenizer_with_remap,
+    load_vocab_map,
+)
 
 
 def set_seed(seed: int) -> None:
@@ -123,6 +129,7 @@ def make_collate_fn(
     pred_token_ids: list[int],
     jepa_target_source: str = "student",
     jepa_teacher_target_key: str = "teacher_s_emb",
+    vocab_map: VocabMap | None = None,
 ):
     """Build a batch collator producing LM/KD tensors and JEPA tensors.
 
@@ -202,6 +209,16 @@ def make_collate_fn(
                 v2_mask[i, : len(v2)] = 1
                 v2_last_idx[i] = len(v2) - 1
 
+        if vocab_map is not None:
+            input_ids = vocab_map.remap_input_ids(input_ids)
+            labels = vocab_map.remap_labels(labels)
+            v1_ids = vocab_map.remap_input_ids(v1_ids)
+            if include_v2:
+                v2_ids = vocab_map.remap_input_ids(v2_ids)
+            topk_ids, topk_valid_mask = vocab_map.remap_topk(topk_ids)
+        else:
+            topk_valid_mask = None
+
         collated: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
@@ -215,6 +232,8 @@ def make_collate_fn(
             "v1_mask": v1_mask,
             "v1_last_idx": v1_last_idx,
         }
+        if topk_valid_mask is not None:
+            collated["topk_valid_mask"] = topk_valid_mask
 
         if include_v2:
             collated["v2_ids"] = v2_ids
@@ -386,6 +405,9 @@ def compute_and_backward_losses(
             batch["sol_lens"],
             max_sol=topk_ids.shape[1],
         )
+        topk_valid_mask = (
+            batch["topk_valid_mask"].to(device) if "topk_valid_mask" in batch else None
+        )
         kl_loss = compute_topk_kl_loss(
             student_logits=sol_logits,
             topk_ids=topk_ids,
@@ -393,6 +415,7 @@ def compute_and_backward_losses(
             mask=sol_mask,
             temperature=temperature,
             kl_type=kl_type,
+            topk_valid_mask=topk_valid_mask,
         )
     else:
         kl_loss = ce_loss.new_zeros(())
@@ -584,6 +607,7 @@ def train(cfg: dict) -> dict:
     (output_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     model_path = cfg["student_init_path"]
+    vocab_map = load_vocab_map(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -631,6 +655,7 @@ def train(cfg: dict) -> dict:
         pred_token_ids,
         jepa_target_source=jepa_target_source,
         jepa_teacher_target_key=jepa_teacher_target_key,
+        vocab_map=vocab_map,
     )
     batch_size = int(cfg.get("batch_size", 2))
     grad_accum = int(cfg.get("grad_accum_steps", 8))
@@ -860,6 +885,7 @@ def train(cfg: dict) -> dict:
             best_dir.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(best_dir)
             tokenizer.save_pretrained(best_dir)
+            copy_vocab_map_if_present(model_path, best_dir)
             (best_dir / "pred_token_ids.json").write_text(json.dumps(pred_token_ids))
             if jepa_proj is not None:
                 torch.save(jepa_proj.state_dict(), output_dir / "jepa_proj_best.pt")
@@ -869,6 +895,7 @@ def train(cfg: dict) -> dict:
     last_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(last_dir)
     tokenizer.save_pretrained(last_dir)
+    copy_vocab_map_if_present(model_path, last_dir)
     (last_dir / "pred_token_ids.json").write_text(json.dumps(pred_token_ids))
     if jepa_proj is not None:
         torch.save(jepa_proj.state_dict(), output_dir / "jepa_proj.pt")
