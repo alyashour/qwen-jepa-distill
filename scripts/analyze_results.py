@@ -21,6 +21,8 @@ COLORS = {
     "pld_mean": "#6C5CE7",
     "pld": "#1B998B",
     "pld_last": "#146B61",
+    "chatml_kd": "#1B4965",
+    "chatml_pld": "#0E7C7B",
     "teacher": "#2C3E50",
     "pos": "#1B998B",
     "pred_off": "#D95F02",
@@ -107,12 +109,13 @@ def rolling_mean(values: list[float], window: int = 25) -> np.ndarray:
 
 
 def plot_full_dataset_comparison(evals: dict[str, dict], out_path: Path) -> None:
-    """Plot full-dataset Standard KD vs. PLD (Mean) vs. PLD (Centered EOS) with 95% Wilson CIs."""
+    """Plot full-dataset Standard KD vs. PLD across Plain-Text Gold and ChatML Teacher-Gen regimes."""
     datasets = [("gsm8k", "GSM8K\n(ID)"), ("svamp", "SVAMP\n(OOD)"), ("asdiv", "ASDiv\n(OOD)")]
     models = [
-        ("Standard KD", "full_iter4_qwen06b_kd_best", COLORS["kd"]),
-        ("PLD (Mean Non-EOS)", "full_iter6_qwen06b_pld_mean_best", COLORS["pld_mean"]),
-        ("PLD (Centered EOS)", "full_iter5_qwen06b_teacher_jepa_best", COLORS["pld"]),
+        ("Plain-Text KD (Iter 4)", "full_iter4_qwen06b_kd_best", COLORS["kd"]),
+        ("Plain-Text PLD (Iter 5)", "full_iter5_qwen06b_teacher_jepa_best", COLORS["pld"]),
+        ("ChatML+Gen KD (Iter 8)", "full512_iter8_chatml_gen_kd_best", COLORS["chatml_kd"]),
+        ("ChatML+Gen All-5 PLD (Iter 8)", "full512_iter8_chatml_gen_pld_best", COLORS["chatml_pld"]),
     ]
     present_models = [
         m for m in models if all(f"{m[1]}_{ds}" in evals for ds, _ in datasets)
@@ -130,12 +133,10 @@ def plot_full_dataset_comparison(evals: dict[str, dict], out_path: Path) -> None
 
     x = np.arange(len(labels))
     n_m = len(present_models)
-    width = 0.25 if n_m == 3 else 0.36
+    width = 0.19 if n_m == 4 else 0.25
     offsets = np.linspace(-(n_m - 1) * width / 2, (n_m - 1) * width / 2, n_m)
 
-    fig, ax = plt.subplots(figsize=(10.5, 5.2))
-    all_vals: list[list[float]] = []
-    all_hi: list[list[float]] = []
+    fig, ax = plt.subplots(figsize=(11.5, 5.4))
 
     for offset, (label, prefix, color) in zip(offsets, present_models):
         vals, lo_e, hi_e = [], [], []
@@ -154,59 +155,38 @@ def plot_full_dataset_comparison(evals: dict[str, dict], out_path: Path) -> None
         lo, hi = wilson_ci_95(micro, n_tot)
         lo_e.append(lo)
         hi_e.append(hi)
-        all_vals.append(vals)
-        all_hi.append(hi_e)
 
         ax.bar(
             x + offset,
             vals,
             width,
             yerr=[lo_e, hi_e],
-            capsize=3.5,
+            capsize=3.0,
             label=label,
             color=color,
-            error_kw={"elinewidth": 1.1, "ecolor": "#333333"},
+            error_kw={"elinewidth": 1.0, "ecolor": "#333333"},
         )
-        is_best = prefix == "full_iter5_qwen06b_teacher_jepa_best"
         for i, (v, h) in enumerate(zip(vals, hi_e)):
             ax.text(
                 x[i] + offset,
-                v + h + 0.9,
+                v + h + 0.8,
                 f"{v:.1f}%",
                 ha="center",
                 va="bottom",
-                fontsize=8.6,
-                fontweight="bold" if is_best else "normal",
-                color="#0F5C54" if is_best else "#222222",
+                fontsize=8.0,
+                color="#222222",
             )
 
-    # Annotate gain of PLD (Centered EOS) over Standard KD
-    kd_vals, pld_vals = all_vals[0], all_vals[-1]
-    for i in range(len(labels)):
-        top_y = max(all_vals[m][i] + all_hi[m][i] for m in range(n_m)) + 5.6
-        delta = pld_vals[i] - kd_vals[i]
-        ax.text(
-            x[i],
-            top_y,
-            f"PLD vs KD: +{delta:.2f} pts",
-            ha="center",
-            va="bottom",
-            fontsize=8.8,
-            fontweight="bold",
-            color="#0F5C54",
-            bbox={"boxstyle": "round,pad=0.22", "facecolor": "#E6F5F3", "edgecolor": "#1B998B", "linewidth": 0.8},
-        )
-
     ax.set_ylabel("Exact-Match Accuracy (%)")
-    ax.set_title("Full-Dataset Accuracy: Standard KD vs. PLD Target Pooling (Qwen3-0.6B)", pad=12)
+    ax.set_title("Full-Dataset Accuracy Across Distillation Regimes (Qwen3-0.6B, 3,868 Problems)", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
-    ax.set_ylim(0, 90)
-    ax.legend(loc="upper center", ncol=n_m, frameon=True)
+    ax.set_ylim(0, 98)
+    ax.legend(loc="upper center", ncol=2, frameon=True, fontsize=9.0)
     fig.text(
         0.5,
         -0.02,
-        "Error bars: 95% Wilson CI | Identical 596M inference architecture & speed",
+        "Error bars: 95% Wilson CI | PLD lifts weak plain-text KD (+5.2 pts), but ties/trails strong ChatML+Gen KD (-0.8 pts)",
         ha="center",
         va="top",
         fontsize=8.8,
@@ -461,12 +441,17 @@ def write_summary_markdown(evals: dict[str, dict], probes: dict[str, dict], out_
 
     # 2. Qwen3-0.6B & Teacher evaluation runs
     relevant_prefixes = (
+        "full512_iter8_",
+        "full512_chatml_",
+        "full_chatml_",
         "full_iter4_qwen06b_",
         "full_iter5_qwen06b_",
         "full_iter6_qwen06b_",
+        "full_iter7a_qwen06b_",
         "iter4_qwen06b_",
         "iter5_qwen06b_",
         "iter6_qwen06b_",
+        "iter7a_qwen06b_",
         "qwen06b_init_",
         "teacher_",
     )

@@ -1,71 +1,43 @@
 # Results: Standard KD vs. Self-Target LLM-JEPA vs. Predictive Latent Distillation
 
-All experiments below distill `unsloth/Qwen3-4B-bnb-4bit` into `Qwen/Qwen3-0.6B` (596M parameters) on a single 8 GB NVIDIA RTX 5060 using the offline Top-64 teacher cache (`7,473` GSM8K training problems, 95/5 train/val split).
+All experiments distill `unsloth/Qwen3-4B-bnb-4bit` into `Qwen/Qwen3-0.6B` (596M parameters) on a single 8 GB NVIDIA RTX 5060 using offline Top-64 teacher caches (`7,473` GSM8K training problems, 95/5 train/val split).
 
-Every student run shares the same optimization setup: 4 epochs, `batch_size=1`, `grad_accum_steps=16` (effective batch size 16), `lr=5e-5` with 5% warmup and cosine decay, `kd_alpha=0.5`, `temperature=2.0`, `kl_type=reverse`, `seed=42`, and `AdamW8bit`. At inference time, all three students are identical `Qwen3-0.6B` checkpoints with zero extra parameters.
+Every run shares the same optimization hyperparameters: 4 epochs, `batch_size=1`, `grad_accum_steps=16` (effective batch size 16), `lr=5e-5` with 5% warmup and cosine decay, `kd_alpha=0.5`, `temperature=2.0`, `kl_type=reverse`, `seed=42`, and `AdamW8bit`. All student checkpoints have identical inference parameters and speed.
 
-## 1. Full-Dataset Comparison (3,868 Test Problems)
+## 1. Full-Dataset Comparison Across All Three Regimes (3,868 Test Problems)
 
-Evaluated with greedy decoding (`batch_size=32`) on the full test splits using each run's best validation-CE checkpoint (Epoch 3):
-
-| Benchmark | Split | Examples | Standard KD | PLD Mean Non-`<eos>` (Iter 6) | **PLD Centered `<eos>` (Iter 5)** | Speed (tok/s) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | 52.24% (689) | **52.99%** (699) | 1,825 |
-| **SVAMP** | OOD | 300 | 51.33% (154) | 55.00% (165) | **60.33%** (181) | 2,077 |
-| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | 63.58% (1,430) | **66.21%** (1,489) | 2,140 |
-| **Overall (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **59.05% / 56.94%** | **61.25% / 59.84%** | |
-
-Both PLD variants beat Standard KD on every benchmark. Centered `<eos>` PLD beat mean-pooled non-`<eos>` PLD across the board as well, even though mean-pooled PLD achieved lower validation KL (`0.5866` vs `0.5918`) and slightly higher question-embedding Linear CKA (`0.6598` vs `0.6547`). Because mean-pooling averages early solution tokens alongside the final answer, it is easier to match from surface cues in the question. Centered `<eos>` sits right after the final answer at the end of the reasoning chain, so predicting it pushes the student to anticipate the completed reasoning outcome rather than early phrasing.
-
-![Full-Dataset Comparison](../results/plots/full_dataset_comparison.png)
-
-## 2. 4-Way Progression on 250-Sample Dev Splits
-
-| Model (`Qwen3-0.6B` unless noted) | Best Val CE | Val KL (`best`) | GSM8K | SVAMP | ASDiv | 3-DS Mean | Probe $R^2$ (Ans Mag) | Linear CKA |
+| Regime & Model (`best` checkpoint) | GSM8K (1,319) | SVAMP (300) | ASDiv (2,249) | Overall (3,868) | Best Val CE | Val KL | Linear CKA | Probe $R^2$ (Ans Mag) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B` Teacher (4-bit) | — | — | 70.4% | 78.0% | 84.8% | 77.7% | — | 1.0000 |
-| Zero-Shot `Qwen3-0.6B` Init | — | — | 10.8% | 19.6% | 31.2% | 20.5% | -0.209 | 0.3376 |
-| Standard KD (`best`) | 0.7672 | 0.5973 | 46.4% | 52.0% | 63.2% | 53.9% | -0.254 | 0.6548 |
-| Self-Target LLM-JEPA (`best`) | **0.7643** | 0.5970 | 45.2% | 54.8% | 60.4% | 53.5% | -0.120 | 0.6526 |
-| **PLD (`best`, ep 3)** | 0.7665 | **0.5918** | **54.0%** | **58.4%** | **68.4%** | **60.3%** | **+0.021** | 0.6547 |
-| **PLD (`last`, ep 4)** | 0.7675 | 0.5939 | **53.6%** | **58.0%** | **66.4%** | **59.3%** | **+0.057** | 0.6523 |
+| **Plain-Text + Gold:** Standard KD (Iter 4) | 47.23% (623) | 51.33% (154) | 61.85% (1,391) | 56.05% (2,168) | 0.7672 | 0.5973 | 0.6548 | -0.254 |
+| **Plain-Text + Gold:** PLD Mean Non-`<eos>` (Iter 6) | 52.24% (689) | 55.00% (165) | 63.58% (1,430) | 59.05% (2,284) | 0.7653 | 0.5866 | 0.6598 | -0.132 |
+| **Plain-Text + Gold:** PLD Dual `[PRED]` (Iter 7A) | 52.01% (686) | 55.00% (165) | 65.27% (1,468) | 59.95% (2,319) | 0.7669 | 0.5832 | 0.6588 | -0.174 |
+| **Plain-Text + Gold:** PLD Centered `<eos>` (Iter 5) | **52.99%** (699) | **60.33%** (181) | **66.21%** (1,489) | **61.25%** (2,369) | 0.7665 | 0.5918 | 0.6547 | **+0.021** |
+| **ChatML + Gold:** Standard KD | 60.42% (797) | **67.33%** (202) | **71.10%** (1,599) | **67.17%** (2,598) | **1.2198** | 1.1101 | 0.4478 | -0.047 |
+| **ChatML + Gold:** PLD Centered `<eos>` | **61.33%** (809) | 65.00% (195) | 70.39% (1,583) | 66.88% (2,587) | 1.2289 | **1.1028** | **0.4853** | **+0.181** |
+| **ChatML + 4B Gen:** Standard KD (Iter 8) | 68.69% (906) | **77.67%** (233) | **81.06%** (1,823) | **76.58%** (2,962) | 0.3575 | 0.4924 | 0.6750 | +0.030 |
+| **ChatML + 4B Gen:** All-5 PLD (Iter 8) | **68.92%** (909) | 77.33% (232) | 79.59% (1,790) | 75.78% (2,931) | **0.3560** | **0.4895** | **0.6778** | **+0.165** |
 
-Self-target LLM-JEPA matched Standard KD on average accuracy (53.5% vs 53.9%). Having a 0.6B student predict its own View-2 hidden states runs into the student's own representation ceiling. Switching the target to a frozen `Qwen3-4B` embedding removes that ceiling and cuts training time by 35% (41.7 min vs 64.4 min at 5.14 GB peak VRAM) because the student View-2 pass is gone.
+*Note: Plain-text runs and ChatML + Gold SVAMP/ASDiv used `max_new_tokens=256`. ChatML + Gold GSM8K and all Iteration 8 evals used `max_new_tokens=512` with clean `<|im_end|>` stopping (`96.4%–99.7%` format rate).*
+
+![Full-Dataset Comparison Across Regimes](../results/plots/full_dataset_comparison.png)
+
+## 2. Key Findings
+
+### A. When PLD Worked (Plain-Text + Gold Solutions, Iterations 4–7A)
+- **Self-target LLM-JEPA (Iter 4)** matched Standard KD on 250-sample dev splits (`53.5%` vs `53.9%` 3-dataset mean); predicting the 0.6B student's own hidden states hit the student's representation ceiling.
+- **Frozen teacher targets + mean-centering (Iter 5)** broke through that ceiling. Raw `<eos>` teacher vectors had `0.966` pairwise cosine similarity across unrelated problems, causing an uncentered run to collapse (`pred_off_diag_sim = 0.999`). Subtracting the training-set mean dropped validation `teacher_off_diag_sim` to `0.00037` and lifted full-dataset accuracy from **56.05% to 61.25%** (+5.20 pts, +201 solved problems).
+- **Target pooling ablation (Iter 5 vs 6 vs 7A):** Full-solution mean pooling (Iter 6: 59.05%) and 50/50 Dual `[PRED]` (Iter 7A: 59.95%) both beat Standard KD, but pure centered `<eos>` (Iter 5: 61.25%) beat both—showing that predicting the post-reasoning final state was stronger than averaging early solution tokens.
+
+### B. Why PLD Stopped Helping Once the Data Pipeline Was Fixed (ChatML + Teacher Generations)
+- Switching from plain-text prompts (`Question: ... Solution:`) to Qwen3's native non-thinking ChatML template fixed the `<|im_end|>` repetition loop (`Qwen3-4B` puts 100.0% probability on `<|im_end|>` right after `#### <answer>`) and jumped **Standard KD alone** to `67.17%` overall on gold solutions.
+- Generating rejection-sampled `Qwen3-4B` ChatML solutions (`6,304 / 7,473` accepted, 84.4%) pushed **Standard KD alone** to **76.58% overall** (`68.69%` GSM8K, `77.67%` SVAMP, `81.06%` ASDiv).
+- In Iteration 8, we combined five targeted PLD upgrades—upper-middle teacher layer (28/36), upper-middle student layer (22/28) to avoid competing with `lm_head`, last-12 non-`<eos>` tail pooling, reasoning delta (`h_tail - h_question`), and train-only top-256 gently whitened PCA. Mechanically, all five worked: PLD beat KD on validation CE (`0.3560` vs `0.3575`), validation KL (`0.4895` vs `0.4924`), Linear CKA (`0.6778` vs `0.6750`), and answer-magnitude probe $R^2$ (`0.165` vs `0.030`) with zero collapse (`val jepa_cos_sim = 0.496`, `pred_off_diag = 0.005`).
+- **Yet accuracy still trailed Standard KD by -0.80 points overall** (`75.78%` vs `76.58%`, losing by -1.47 pts on ASDiv) at 31% higher training time (`54.3 min` vs `41.4 min`). Once `Qwen3-0.6B` receives clean, in-format per-token Reverse KL on teacher-generated solutions, token-level KD already closes most of the gap to `Qwen3-4B`, and better question-level linear probes do not prevent step-by-step arithmetic execution errors during generation.
 
 ![Qwen3-0.6B Ablation Overview](../results/plots/qwen06b_ablation_overview.png)
-
-## 3. Why Mean-Centering Was Required
-
-Raw `teacher_s_emb` vectors come from `Qwen3-4B`'s final `<eos>` hidden state (`last_hidden[-1]`). Across unrelated math problems, those raw vectors already have `0.966` pairwise cosine similarity. In an initial uncentered run, the bias-free projection head (`1024 -> 2560`) collapsed straight onto the shared mean direction by step 214 (`pred_off_diag_sim = 0.9990`, `jepa_cos_sim = 0.984`, `jepa_loss = 0.016`).
-
-Subtracting the training-set mean vector (`jepa_center_target: true`) dropped validation `teacher_off_diag_sim` from `0.96645` to `0.00037` while keeping ~18% of the original vector norm as problem-specific variation. Under centered targets, PLD converged cleanly without collapse:
-
-| Epoch | Step | `val ce` | `val kl` | `val jepa_cos_sim` | `val pred_off_diag_sim` | `val teacher_off_diag_sim` |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 444 | 0.82362 | 0.71174 | 0.21050 | 0.10042 | 0.00037 |
-| 2 | 888 | 0.77659 | 0.62026 | 0.33028 | 0.05312 | 0.00037 |
-| 3 (`best`) | 1,332 | **0.76651** | **0.59180** | 0.36363 | 0.03261 | 0.00037 |
-| 4 (`last`) | 1,776 | 0.76748 | 0.59387 | **0.36545** | **0.01661** | 0.00037 |
-
 ![Validation Dynamics and PLD Latent Health](../results/plots/qwen06b_val_dynamics.png)
-
-## 4. Representation Probes
-
-Frozen question embeddings from PLD are the only checkpoints that beat a mean-prediction baseline (`R² > 0`) on held-out answer-magnitude regression (`+0.021` on `best`, `+0.057` on `last`, vs `-0.254` for Standard KD and `-0.120` for Self-Target JEPA). Uncentered question-embedding Linear CKA stays flat around `0.655` across all distilled `Qwen3-0.6B` runs.
-
 ![Representation Probes](../results/plots/representation_probes.png)
 
-## 5. Caveats & Next Iteration Options
-
-Results above are from a single seed (`seed=42`). Based on the Iteration 5 vs. Iteration 6 finding—that predicting the post-reasoning `<eos>` summary beat predicting the full-solution average on every math benchmark, while full-solution averaging gave lower validation KL and higher CKA—here are the candidate follow-ups for Iteration 7:
-
-- **Option A — Dual `[PRED]` Targets (Recommended first test):**  
-  Assign each of the two existing `[PRED]` tokens a distinct frozen teacher target, each with its own training-only bias-free linear head (`1024 -> 2560`): `[PRED]_1` predicts the centered whole-solution average (`teacher_s_mean_emb`) and `[PRED]_2` (which causally attends to `[PRED]_1`) predicts the centered final `<eos>` state (`teacher_s_emb`), with averaged cosine loss (`0.5 * loss_1 + 0.5 * loss_2`). Requires zero teacher re-caching since both embeddings are already on disk.
-- **Option B — Tail-Window Mean Pooling (Last $n$ Non-`<eos>` Tokens):**  
-  Mean-pool only the last $n$ solution tokens before `<eos>` (e.g., $n = 8$ or $16$, covering the final calculation step and `#### <answer>`), then train-mean center. This drops early restatement prose without relying on a single `<eos>` token. (Under cosine similarity, the sum and mean of the last $n$ tokens are mathematically identical because cosine similarity normalizes vector length.) Requires a ~7.5 min `Qwen3-4B` cache augmentation pass.
-- **Option C — Concatenated Teacher Target (`[centered_mean, centered_eos]`):**  
-  L2-normalize and concatenate both centered teacher targets into a single `5120`-dim vector predicted from `[PRED]_2` via one bias-free `1024 -> 5120` linear layer. Requires zero re-caching and tests whether a single joint target matches or beats splitting across two `[PRED]` tokens.
-- **Option D — Variance & Loss-Weight Checks:**  
-  Repeat centered `<eos>` PLD with a second random seed (e.g., `seed=123`) to quantify run-to-run variance, and sweep `jepa_weight` $\in \{0.25, 0.5, 1.0\}$ now that mean-centering raises the effective JEPA loss scale compared to uncentered runs.
-
-**Fast screening note:** Because validation CE and KL alone did not rank Iteration 5 above Iteration 6, any 1–2 epoch screening run should be evaluated with a quick 250-sample math eval on GSM8K, SVAMP, and ASDiv rather than judged on loss curves alone.
+## 3. Future Work
+- **Smaller student models (larger teacher-student capacity gap):** With `Qwen3-4B -> Qwen3-0.6B`, strong ChatML + teacher-generated KD already gets `Qwen3-0.6B` close to `Qwen3-4B`'s accuracy (~69% GSM8K / ~78% SVAMP / ~81% ASDiv). Testing PLD on much smaller students (e.g., 100M–300M parameters) will open up a wider capacity gap where latent-space guidance has room to separate from token-level KD.
+- **Multi-seed verification:** All runs above used `seed=42`.

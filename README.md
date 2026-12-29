@@ -1,57 +1,58 @@
 # qwen-jepa-distill
 
-This repo compares three ways of distilling `Qwen3-4B` into `Qwen3-0.6B` for math reasoning on a single 8 GB RTX 5060: standard logit distillation (`CE + Reverse KL`), self-target LLM-JEPA, and **Predictive Latent Distillation (PLD)**. Every student keeps the exact same 596M-parameter architecture and inference speed.
+This repo tests whether adding a JEPA-style latent prediction loss to knowledge distillation helps `Qwen3-0.6B` generalize better on math reasoning than standard token-level logit distillation (`CE + Reverse KL`) alone. Everything runs on a single 8 GB NVIDIA RTX 5060 using offline cached `Qwen3-4B` outputs.
 
-## The comparison
+## What we tested
 
-[LLM-JEPA](https://arxiv.org/abs/2509.14252) showed that predicting solution embeddings from question tokens improves fine-tuning on math tasks. We wanted to see if that gain still holds when you already have soft teacher logits from a 4B model, and what happens when the JEPA target comes from the teacher instead of the student.
+We compared three distillation setups on `Qwen3-0.6B` (596M parameters, identical architecture and inference speed across every run):
 
-We cached Top-64 token log-probs and solution embeddings from 4-bit `Qwen3-4B` across all 7,473 GSM8K training problems once offline. Then we trained `Qwen3-0.6B` for 4 epochs under matched hyperparameters (`batch_size=1`, `grad_accum=16`, `lr=5e-5`, `kd_alpha=0.5`, `temperature=2.0`, `seed=42`) across three setups:
-
-- **Standard KD:** Next-token cross-entropy plus Reverse KL against the cached Top-64 teacher distribution.
+- **Standard KD:** Next-token cross-entropy plus Reverse KL against cached Top-64 `Qwen3-4B` log-probabilities.
 - **Self-Target LLM-JEPA:** Standard KD plus a cosine loss where the student reads `Question + [PRED]_1 [PRED]_2` and predicts its own mean-pooled solution embedding.
-- **Predictive Latent Distillation (PLD):** Standard KD plus a cosine loss where the student projects its `[PRED]` hidden state through a training-only, bias-free linear layer (`1024 -> 2560`) to predict the frozen `Qwen3-4B` solution embedding, mean-centered across the training set.
+- **Predictive Latent Distillation (PLD):** Standard KD plus a cosine loss where the student projects its `[PRED]` hidden state through a training-only, bias-free linear layer to predict a frozen, mean-centered `Qwen3-4B` solution embedding.
 
-Self-target LLM-JEPA matched standard KD on 250-sample dev splits (53.5% vs 53.9% average across GSM8K, SVAMP, and ASDiv). The 0.6B student was predicting its own limited representations. Switching to frozen teacher targets with PLD fixed that ceiling and removed the View-2 forward pass, cutting 4-epoch training time from 64 minutes down to 41.7 minutes at 5.14 GB peak VRAM.
+We tested KD vs. PLD across three increasingly strong data regimes on GSM8K (`7,473` training problems, 4 epochs, matched hyperparameters):
 
-## Full-dataset results
+1. **Plain-text prompt + terse gold GSM8K solutions (Iterations 4–7A)**
+2. **Native Qwen3 ChatML prompt + terse gold GSM8K solutions**
+3. **Native Qwen3 ChatML prompt + rejection-sampled `Qwen3-4B` generated solutions (Iteration 8)**
 
-Evaluated on the full test splits (3,868 problems total, greedy decoding at `batch_size=32`) using the best validation-CE checkpoint from each 4-epoch run:
+## Main findings (3,868 full-dataset test problems)
 
-| Benchmark | Split | Examples | Standard KD | Predictive Latent Distillation (PLD) | Delta |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | **52.99%** (699) | **+5.76 pts** (+76) |
-| **SVAMP** | OOD | 300 | 51.33% (154) | **60.33%** (181) | **+9.00 pts** (+27) |
-| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | **66.21%** (1,489) | **+4.36 pts** (+98) |
-| **Total (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **61.25% / 59.84%** | **+5.20 / +6.37 pts** (+201) |
+| Regime & Model (`Qwen3-0.6B`, `best`) | GSM8K (1,319) | SVAMP (300) | ASDiv (2,249) | Overall (3,868) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Plain-Text + Gold:** Standard KD | 47.2% | 51.3% | 61.9% | **56.1%** |
+| **Plain-Text + Gold:** PLD (Centered `<eos>`) | **53.0%** | **60.3%** | **66.2%** | **61.3%** (+5.2 pts) |
+| **ChatML + Gold:** Standard KD | 60.4% | **67.3%** | **71.1%** | **67.2%** |
+| **ChatML + Gold:** PLD (Centered `<eos>`) | **61.3%** | 65.0% | 70.4% | **66.9%** (-0.3 pts) |
+| **ChatML + 4B Gen:** Standard KD | 68.7% | **77.7%** | **81.1%** | **76.6%** |
+| **ChatML + 4B Gen:** All-5 PLD (Layer 22/28, PCA-256) | **68.9%** | 77.3% | 79.6% | **75.8%** (-0.8 pts) |
 
-Both models run at the same inference speed (`1,825 tok/s` on GSM8K and `2,140 tok/s` on ASDiv). The projection layer and `[PRED]` tokens are dropped after training.
+*Note: ChatML + Gold SVAMP/ASDiv were evaluated at `max_new_tokens=256`; GSM8K and all Iteration 8 evals used `max_new_tokens=512` with clean `<|im_end|>` stopping.*
 
-One detail mattered a lot. Raw `Qwen3-4B` `<eos>` embeddings already have `0.966` pairwise cosine similarity across unrelated math problems because of shared end-of-sequence anisotropy. In an uncentered test run, the projection head collapsed straight to the average vector (`pred_off_diag_sim = 0.999`, `jepa_cos_sim = 0.984`) by step 214. Subtracting the training-set mean vector from `teacher_s_emb` dropped validation off-diagonal target similarity to `0.0004`, forcing the student to predict problem-specific structure (`val jepa_cos_sim = 0.365`, `pred_off_diag_sim = 0.017`).
+Three conclusions stand out:
 
-## Running the experiments
+1. **PLD helped when token-level KD was weak, and stopped helping once KD was strong.** Under the plain-text prompt with terse gold solutions, centered `<eos>` PLD beat Standard KD by +5.2 points overall (+201 solved problems). Once we fixed the prompt format to Qwen3's native ChatML and distilled from `Qwen3-4B`'s own generated solutions, Standard KD alone jumped from 56.1% to **76.6%** overall (68.7% GSM8K, 77.7% SVAMP, 81.1% ASDiv), and neither centered `<eos>` PLD nor our upgraded layer-22/28 PCA-delta PLD beat it.
+2. **Latent probe gains did not guarantee generation gains.** Even in Iteration 8, PLD beat Standard KD on validation CE (`0.3560` vs `0.3575`), validation KL (`0.4895` vs `0.4924`), Linear CKA (`0.6778` vs `0.6750`), and frozen question-embedding answer-magnitude probe $R^2$ (`0.165` vs `0.030`), yet lost by -0.8 points overall (-1.5 pts on ASDiv). At ~69–81% accuracy, errors are driven by multi-step execution mistakes during generation rather than question-level representation quality.
+3. **Future direction:** Because `Qwen3-0.6B` with clean ChatML + teacher-generated KD already closes most of the gap to `Qwen3-4B`, future work should test PLD on **smaller student models** (where the capacity gap between teacher and student stays wide even under strong token-level KD).
+
+## Running the code
 
 ```bash
 # 1. Install dependencies (Python 3.12 + PyTorch cu128)
 uv sync --extra dev --python 3.12
 
-# 2. Run unit tests (13 tests)
+# 2. Run unit tests (17 tests)
 uv run pytest -v
 
-# 3. Cache offline Top-64 logits and embeddings from Qwen3-4B (~3.1 GB VRAM)
-uv run python -m jepa_distill.teacher_cache \
-  --teacher-model unsloth/Qwen3-4B-bnb-4bit \
-  --output-dir data/teacher_cache
+# 3. Run the full Iteration 8 pipeline (batched 4B generation + KD vs All-5 PLD + 512-tok evals)
+bash scripts/run_iter8_overnight.sh
 
-# 4. Run Standard KD and Self-Target LLM-JEPA (Iteration 4)
-bash scripts/run_iter4.sh
-
-# 5. Run Predictive Latent Distillation (Iteration 5)
-bash scripts/run_iter5.sh
+# 4. Chat interactively with a trained checkpoint (solo or side-by-side)
+uv run python scripts/chat.py --model-path checkpoints/iter8_chatml_gen_kd/best
 ```
 
 ## Results and plots
 
-- [docs/RESULTS.md](docs/RESULTS.md): Full breakdown of the `Qwen3-0.6B` comparison, validation curves, `<eos>` mean-centering diagnostic, and representation probes.
-- [results/summary_table.md](results/summary_table.md): Generated summary tables from `scripts/analyze_results.py`.
+- [docs/RESULTS.md](docs/RESULTS.md): Full breakdown across all regimes, target pooling ablations, `<eos>` mean-centering diagnostics, and probes.
+- [results/summary_table.md](results/summary_table.md): Full evaluation summary generated by `scripts/analyze_results.py`.
 - Plots in [results/plots/](results/plots/): `full_dataset_comparison.png`, `qwen06b_ablation_overview.png`, `qwen06b_val_dynamics.png`, and `representation_probes.png`.
