@@ -1,6 +1,6 @@
 """Unit tests for math answer extraction and normalization."""
 
-from jepa_distill.data import answers_match, extract_numerical_answer, subsample_examples
+from jepa_distill.data import answers_match, extract_numerical_answer, format_prompt, subsample_examples
 
 
 def test_extract_gsm8k_hash_format():
@@ -29,3 +29,10 @@ def test_subsample_examples_deterministic():
     s2 = subsample_examples(items, 0.25, seed=7)
     assert len(s1) == 25
     assert s1 == s2
+
+
+def test_format_prompt_uses_qwen3_chatml():
+    p = format_prompt("What is 2 + 2?")
+    assert p.startswith("<|im_start|>user\n")
+    assert "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" in p
+    assert "What is 2 + 2?" in p

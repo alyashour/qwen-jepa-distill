@@ -12,10 +12,12 @@ from datasets import load_dataset
 
 
 PROMPT_TEMPLATE = (
+    "<|im_start|>user\n"
     "Solve the following math problem step by step. "
     "End your solution with '#### <number>'.\n\n"
-    "Question: {question}\n\n"
-    "Solution:\n"
+    "{question}<|im_end|>\n"
+    "<|im_start|>assistant\n"
+    "<think>\n\n</think>\n\n"
 )
 
 
