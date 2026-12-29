@@ -437,17 +437,17 @@ def compute_and_backward_losses(
 
             # View 1 (with gradient): Question + [PRED]_1..k -> project into teacher space
             use_mid_layer = jepa_student_layer_idx != -1
-            v1_out = model.model(
-                input_ids=v1_ids,
-                attention_mask=v1_mask,
-                output_hidden_states=use_mid_layer,
-                use_cache=False,
-            )
-            v1_h = (
-                v1_out.hidden_states[jepa_student_layer_idx]
-                if use_mid_layer
-                else v1_out.last_hidden_state
-            )
+            if use_mid_layer:
+                v1_out = model.model(
+                    input_ids=v1_ids,
+                    attention_mask=v1_mask,
+                    output_hidden_states=True,
+                    use_cache=False,
+                )
+                v1_h = v1_out.hidden_states[jepa_student_layer_idx]
+            else:
+                v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
+                v1_h = v1_out.last_hidden_state
             pred_emb = v1_h[row_idx, v1_last]
             proj_dtype = next(jepa_proj.parameters()).dtype
             pred_for_loss = jepa_proj(pred_emb.to(proj_dtype))
