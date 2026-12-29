@@ -274,11 +274,16 @@ def prune_model_vocab(
     model.config.vocab_size = target_vocab_size
     new_eos = vmap.map_single(tokenizer.eos_token_id)
     new_pad = vmap.map_single(tokenizer.pad_token_id)
+    new_bos = vmap.map_single(getattr(model.config, "bos_token_id", None))
     model.config.eos_token_id = new_eos
     model.config.pad_token_id = new_pad
+    if getattr(model.config, "bos_token_id", None) is not None:
+        model.config.bos_token_id = new_bos
     if hasattr(model, "generation_config") and model.generation_config is not None:
         model.generation_config.eos_token_id = new_eos
         model.generation_config.pad_token_id = new_pad
+        if getattr(model.generation_config, "bos_token_id", None) is not None:
+            model.generation_config.bos_token_id = new_bos
 
     # Sanity forward pass on CPU
     with torch.no_grad():
