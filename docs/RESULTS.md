@@ -8,12 +8,14 @@ Every student run shares the same optimization setup: 4 epochs, `batch_size=1`, 
 
 Evaluated with greedy decoding (`batch_size=32`) on the full test splits using each run's best validation-CE checkpoint (Epoch 3):
 
-| Benchmark | Split | Examples | Standard KD | Predictive Latent Distillation (PLD) | Delta | Speed (tok/s) |
+| Benchmark | Split | Examples | Standard KD | PLD Mean Non-`<eos>` (Iter 6) | **PLD Centered `<eos>` (Iter 5)** | Speed (tok/s) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | **52.99%** (699) | **+5.76 pts** (+76) | 1,825 |
-| **SVAMP** | OOD | 300 | 51.33% (154) | **60.33%** (181) | **+9.00 pts** (+27) | 2,077 |
-| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | **66.21%** (1,489) | **+4.36 pts** (+98) | 2,140 |
-| **Overall (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **61.25% / 59.84%** | **+5.20 / +6.37 pts** (+201) | |
+| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | 52.24% (689) | **52.99%** (699) | 1,825 |
+| **SVAMP** | OOD | 300 | 51.33% (154) | 55.00% (165) | **60.33%** (181) | 2,077 |
+| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | 63.58% (1,430) | **66.21%** (1,489) | 2,140 |
+| **Overall (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **59.05% / 56.94%** | **61.25% / 59.84%** | |
+
+Both PLD variants beat Standard KD on every benchmark. Centered `<eos>` PLD beat mean-pooled non-`<eos>` PLD across the board as well, even though mean-pooled PLD achieved lower validation KL (`0.5866` vs `0.5918`) and slightly higher question-embedding Linear CKA (`0.6598` vs `0.6547`). Because mean-pooling averages early solution tokens alongside the final answer, it is easier to match from surface cues in the question. Centered `<eos>` sits right after the final answer at the end of the reasoning chain, so predicting it pushes the student to anticipate the completed reasoning outcome rather than early phrasing.
 
 ![Full-Dataset Comparison](../results/plots/full_dataset_comparison.png)
 
@@ -53,7 +55,7 @@ Frozen question embeddings from PLD are the only checkpoints that beat a mean-pr
 
 ![Representation Probes](../results/plots/representation_probes.png)
 
-## 5. Caveats & Next Experiment
+## 5. Caveats & Next Steps
 
 - Results above are from a single seed (`seed=42`). Repeating with a second seed will pin down run-to-run variance.
-- PLD achieved these gains using only the 18%-norm problem-specific residual of `Qwen3-4B`'s `<eos>` hidden state. The next natural test is re-caching **mean-pooled non-`<eos>` solution embeddings** from `Qwen3-4B` so PLD predicts the full solution representation directly.
+- Centered `<eos>` outperformed mean-pooled non-`<eos>`, suggesting that **final-state** teacher representations (post-reasoning summary) are a stronger distillation target than averaging over the full solution trajectory. Testing the final-answer token span (`#### <answer>`) or tuning `jepa_weight` are natural next ablations.

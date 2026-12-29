@@ -19,6 +19,9 @@
 | `full_iter5_qwen06b_teacher_jepa_best_asdiv` | asdiv | 2249 | 1 | 66.21% | 94.9% | 2140.1 |
 | `full_iter5_qwen06b_teacher_jepa_best_gsm8k` | gsm8k | 1319 | 1 | 52.99% | 90.5% | 1825.1 |
 | `full_iter5_qwen06b_teacher_jepa_best_svamp` | svamp | 300 | 1 | 60.33% | 96.7% | 2076.7 |
+| `full_iter6_qwen06b_pld_mean_best_asdiv` | asdiv | 2249 | 1 | 63.58% | 94.4% | 2145.3 |
+| `full_iter6_qwen06b_pld_mean_best_gsm8k` | gsm8k | 1319 | 1 | 52.24% | 89.8% | 1825.4 |
+| `full_iter6_qwen06b_pld_mean_best_svamp` | svamp | 300 | 1 | 55.00% | 95.7% | 2083.3 |
 | `iter4_qwen06b_jepa_best_asdiv` | asdiv | 250 | 1 | 60.40% | 96.4% | 1523.9 |
 | `iter4_qwen06b_jepa_best_gsm8k` | gsm8k | 250 | 1 | 45.20% | 94.8% | 1411.5 |
 | `iter4_qwen06b_jepa_best_svamp` | svamp | 250 | 1 | 54.80% | 95.2% | 1541.3 |
@@ -37,6 +40,12 @@
 | `iter5_qwen06b_teacher_jepa_last_asdiv` | asdiv | 250 | 1 | 66.40% | 93.2% | 1518.4 |
 | `iter5_qwen06b_teacher_jepa_last_gsm8k` | gsm8k | 250 | 1 | 53.60% | 92.4% | 1406.6 |
 | `iter5_qwen06b_teacher_jepa_last_svamp` | svamp | 250 | 1 | 58.00% | 94.4% | 1545.7 |
+| `iter6_qwen06b_pld_mean_best_asdiv` | asdiv | 250 | 1 | 64.80% | 95.2% | 2045.0 |
+| `iter6_qwen06b_pld_mean_best_gsm8k` | gsm8k | 250 | 1 | 48.80% | 89.6% | 1818.8 |
+| `iter6_qwen06b_pld_mean_best_svamp` | svamp | 250 | 1 | 53.60% | 95.6% | 2109.3 |
+| `iter6_qwen06b_pld_mean_last_asdiv` | asdiv | 250 | 1 | 66.40% | 94.8% | 2039.5 |
+| `iter6_qwen06b_pld_mean_last_gsm8k` | gsm8k | 250 | 1 | 53.20% | 88.4% | 1815.4 |
+| `iter6_qwen06b_pld_mean_last_svamp` | svamp | 250 | 1 | 55.60% | 96.4% | 2102.7 |
 | `qwen06b_init_asdiv` | asdiv | 250 | 1 | 31.20% | 63.6% | 1524.2 |
 | `qwen06b_init_gsm8k` | gsm8k | 250 | 1 | 10.80% | 50.0% | 1411.7 |
 | `qwen06b_init_svamp` | svamp | 250 | 1 | 19.60% | 65.2% | 1543.6 |

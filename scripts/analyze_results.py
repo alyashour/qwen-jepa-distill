@@ -18,6 +18,7 @@ COLORS = {
     "init": "#7F8C8D",
     "kd": "#2E86AB",
     "jepa": "#E67E22",
+    "pld_mean": "#6C5CE7",
     "pld": "#1B998B",
     "pld_last": "#146B61",
     "teacher": "#2C3E50",
@@ -106,113 +107,102 @@ def rolling_mean(values: list[float], window: int = 25) -> np.ndarray:
 
 
 def plot_full_dataset_comparison(evals: dict[str, dict], out_path: Path) -> None:
-    """Plot full-dataset Standard KD vs. PLD accuracy with 95% Wilson CIs and deltas."""
+    """Plot full-dataset Standard KD vs. PLD (Mean) vs. PLD (Centered EOS) with 95% Wilson CIs."""
     datasets = [("gsm8k", "GSM8K\n(ID)"), ("svamp", "SVAMP\n(OOD)"), ("asdiv", "ASDiv\n(OOD)")]
-    kd_keys = [f"full_iter4_qwen06b_kd_best_{ds}" for ds, _ in datasets]
-    pld_keys = [f"full_iter5_qwen06b_teacher_jepa_best_{ds}" for ds, _ in datasets]
-    if not all(k in evals for k in kd_keys + pld_keys):
+    models = [
+        ("Standard KD", "full_iter4_qwen06b_kd_best", COLORS["kd"]),
+        ("PLD (Mean Non-EOS)", "full_iter6_qwen06b_pld_mean_best", COLORS["pld_mean"]),
+        ("PLD (Centered EOS)", "full_iter5_qwen06b_teacher_jepa_best", COLORS["pld"]),
+    ]
+    present_models = [
+        m for m in models if all(f"{m[1]}_{ds}" in evals for ds, _ in datasets)
+    ]
+    if len(present_models) < 2:
         return
 
     labels = []
-    kd_vals, pld_vals = [], []
-    kd_err_lo, kd_err_hi = [], []
-    pld_err_lo, pld_err_hi = [], []
-
-    kd_correct_tot, pld_correct_tot, n_tot = 0, 0, 0
-    for (ds, title), kk, pk in zip(datasets, kd_keys, pld_keys):
-        kr, pr = evals[kk], evals[pk]
-        n = int(kr["num_examples"])
+    n_tot = 0
+    for ds, title in datasets:
+        n = int(evals[f"{present_models[0][1]}_{ds}"]["num_examples"])
         labels.append(f"{title}\n(n={n:,})")
-        kd_vals.append(kr["accuracy"] * 100.0)
-        pld_vals.append(pr["accuracy"] * 100.0)
-        lo, hi = wilson_ci_95(kr["accuracy"], n)
-        kd_err_lo.append(lo)
-        kd_err_hi.append(hi)
-        lo, hi = wilson_ci_95(pr["accuracy"], n)
-        pld_err_lo.append(lo)
-        pld_err_hi.append(hi)
-        kd_correct_tot += round(kr["accuracy"] * n)
-        pld_correct_tot += round(pr["accuracy"] * n)
         n_tot += n
-
-    # Add pooled overall micro-average bar
-    kd_micro = kd_correct_tot / n_tot
-    pld_micro = pld_correct_tot / n_tot
     labels.append(f"All Benchmarks\n(n={n_tot:,})")
-    kd_vals.append(kd_micro * 100.0)
-    pld_vals.append(pld_micro * 100.0)
-    lo, hi = wilson_ci_95(kd_micro, n_tot)
-    kd_err_lo.append(lo)
-    kd_err_hi.append(hi)
-    lo, hi = wilson_ci_95(pld_micro, n_tot)
-    pld_err_lo.append(lo)
-    pld_err_hi.append(hi)
 
     x = np.arange(len(labels))
-    width = 0.36
+    n_m = len(present_models)
+    width = 0.25 if n_m == 3 else 0.36
+    offsets = np.linspace(-(n_m - 1) * width / 2, (n_m - 1) * width / 2, n_m)
 
-    fig, ax = plt.subplots(figsize=(9.5, 5.0))
-    b_kd = ax.bar(
-        x - width / 2,
-        kd_vals,
-        width,
-        yerr=[kd_err_lo, kd_err_hi],
-        capsize=4,
-        label="Standard KD (CE + Reverse KL)",
-        color=COLORS["kd"],
-        error_kw={"elinewidth": 1.2, "ecolor": "#333333"},
-    )
-    b_pld = ax.bar(
-        x + width / 2,
-        pld_vals,
-        width,
-        yerr=[pld_err_lo, pld_err_hi],
-        capsize=4,
-        label="Predictive Latent Distillation (PLD)",
-        color=COLORS["pld"],
-        error_kw={"elinewidth": 1.2, "ecolor": "#333333"},
-    )
+    fig, ax = plt.subplots(figsize=(10.5, 5.2))
+    all_vals: list[list[float]] = []
+    all_hi: list[list[float]] = []
 
-    for i, (kv, pv, khi, phi) in enumerate(zip(kd_vals, pld_vals, kd_err_hi, pld_err_hi)):
-        ax.text(
-            x[i] - width / 2,
-            kv + khi + 1.0,
-            f"{kv:.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=9.5,
-            color="#222222",
+    for offset, (label, prefix, color) in zip(offsets, present_models):
+        vals, lo_e, hi_e = [], [], []
+        tot_c = 0
+        for ds, _ in datasets:
+            r = evals[f"{prefix}_{ds}"]
+            n = int(r["num_examples"])
+            acc = r["accuracy"]
+            vals.append(acc * 100.0)
+            lo, hi = wilson_ci_95(acc, n)
+            lo_e.append(lo)
+            hi_e.append(hi)
+            tot_c += round(acc * n)
+        micro = tot_c / n_tot
+        vals.append(micro * 100.0)
+        lo, hi = wilson_ci_95(micro, n_tot)
+        lo_e.append(lo)
+        hi_e.append(hi)
+        all_vals.append(vals)
+        all_hi.append(hi_e)
+
+        ax.bar(
+            x + offset,
+            vals,
+            width,
+            yerr=[lo_e, hi_e],
+            capsize=3.5,
+            label=label,
+            color=color,
+            error_kw={"elinewidth": 1.1, "ecolor": "#333333"},
         )
-        ax.text(
-            x[i] + width / 2,
-            pv + phi + 1.0,
-            f"{pv:.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=9.5,
-            fontweight="bold",
-            color="#0F5C54",
-        )
-        delta = pv - kv
-        top_y = max(kv + khi, pv + phi) + 5.8
+        is_best = prefix == "full_iter5_qwen06b_teacher_jepa_best"
+        for i, (v, h) in enumerate(zip(vals, hi_e)):
+            ax.text(
+                x[i] + offset,
+                v + h + 0.9,
+                f"{v:.1f}%",
+                ha="center",
+                va="bottom",
+                fontsize=8.6,
+                fontweight="bold" if is_best else "normal",
+                color="#0F5C54" if is_best else "#222222",
+            )
+
+    # Annotate gain of PLD (Centered EOS) over Standard KD
+    kd_vals, pld_vals = all_vals[0], all_vals[-1]
+    for i in range(len(labels)):
+        top_y = max(all_vals[m][i] + all_hi[m][i] for m in range(n_m)) + 5.6
+        delta = pld_vals[i] - kd_vals[i]
         ax.text(
             x[i],
             top_y,
-            f"+{delta:.2f} pts",
+            f"PLD vs KD: +{delta:.2f} pts",
             ha="center",
             va="bottom",
-            fontsize=9.5,
+            fontsize=8.8,
             fontweight="bold",
             color="#0F5C54",
             bbox={"boxstyle": "round,pad=0.22", "facecolor": "#E6F5F3", "edgecolor": "#1B998B", "linewidth": 0.8},
         )
 
     ax.set_ylabel("Exact-Match Accuracy (%)")
-    ax.set_title("Full-Dataset Accuracy: Standard KD vs. Predictive Latent Distillation (Qwen3-0.6B)", pad=12)
+    ax.set_title("Full-Dataset Accuracy: Standard KD vs. PLD Target Pooling (Qwen3-0.6B)", pad=12)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_ylim(0, 90)
-    ax.legend(loc="upper center", ncol=2, frameon=True)
+    ax.legend(loc="upper center", ncol=n_m, frameon=True)
     fig.text(
         0.5,
         -0.02,
@@ -300,7 +290,8 @@ def plot_qwen06b_val_dynamics(checkpoints_dir: Path, out_path: Path) -> None:
     runs = [
         ("Standard KD", "iter4_qwen06b_kd", COLORS["kd"], "o-"),
         ("Self-Target LLM-JEPA", "iter4_qwen06b_jepa", COLORS["jepa"], "s-"),
-        ("Predictive Latent Distillation (PLD)", "iter5_qwen06b_teacher_jepa", COLORS["pld"], "D-"),
+        ("PLD (Mean Non-EOS)", "iter6_qwen06b_pld_mean", COLORS["pld_mean"], "^-"),
+        ("PLD (Centered EOS)", "iter5_qwen06b_teacher_jepa", COLORS["pld"], "D-"),
     ]
     loaded: list[tuple[str, str, str, list[dict], list[dict]]] = []
     for label, dirname, color, style in runs:
@@ -376,8 +367,9 @@ def plot_representation_probes(probes: dict[str, dict], out_path: Path) -> None:
         ("Zero-Shot\nInit", "probes_qwen06b_init", COLORS["init"]),
         ("Standard\nKD", "probes_iter4_qwen06b_kd", COLORS["kd"]),
         ("Self-Target\nJEPA", "probes_iter4_qwen06b_jepa", COLORS["jepa"]),
-        ("PLD\n(best)", "probes_iter5_qwen06b_teacher_jepa_best", COLORS["pld"]),
-        ("PLD\n(last)", "probes_iter5_qwen06b_teacher_jepa_last", COLORS["pld_last"]),
+        ("PLD Mean\n(best)", "probes_iter6_qwen06b_pld_mean_best", COLORS["pld_mean"]),
+        ("PLD EOS\n(best)", "probes_iter5_qwen06b_teacher_jepa_best", COLORS["pld"]),
+        ("PLD EOS\n(last)", "probes_iter5_qwen06b_teacher_jepa_last", COLORS["pld_last"]),
     ]
     present = [(lbl, probes[k], c) for lbl, k, c in entries if k in probes]
     if len(present) < 2:
@@ -471,8 +463,10 @@ def write_summary_markdown(evals: dict[str, dict], probes: dict[str, dict], out_
     relevant_prefixes = (
         "full_iter4_qwen06b_",
         "full_iter5_qwen06b_",
+        "full_iter6_qwen06b_",
         "iter4_qwen06b_",
         "iter5_qwen06b_",
+        "iter6_qwen06b_",
         "qwen06b_init_",
         "teacher_",
     )
