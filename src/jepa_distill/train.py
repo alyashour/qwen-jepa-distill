@@ -122,12 +122,13 @@ def make_collate_fn(
     pad_token_id: int,
     pred_token_ids: list[int],
     jepa_target_source: str = "student",
+    jepa_teacher_target_key: str = "teacher_s_emb",
 ):
     """Build a batch collator producing LM/KD tensors and JEPA tensors.
 
     When `jepa_target_source == "teacher"`, View 2 tensors (`v2_ids`, `v2_mask`,
-    `v2_last_idx`) are omitted and `teacher_s_emb` is required and stacked into
-    a `[B, D_teacher]` float tensor.
+    `v2_last_idx`) are omitted and `jepa_teacher_target_key` (default
+    `"teacher_s_emb"`) is required and stacked into `batch["teacher_s_emb"]`.
     """
     if jepa_target_source not in ("student", "teacher"):
         raise ValueError(
@@ -220,14 +221,14 @@ def make_collate_fn(
             collated["v2_mask"] = v2_mask
             collated["v2_last_idx"] = v2_last_idx
 
-        has_teacher_emb = all("teacher_s_emb" in rec for rec in batch)
+        has_teacher_emb = all(jepa_teacher_target_key in rec for rec in batch)
         if has_teacher_emb:
             collated["teacher_s_emb"] = torch.stack(
-                [rec["teacher_s_emb"].float() for rec in batch], dim=0
+                [rec[jepa_teacher_target_key].float() for rec in batch], dim=0
             )
         elif jepa_target_source == "teacher":
             raise ValueError(
-                "jepa_target_source='teacher' requires 'teacher_s_emb' in every dataset record."
+                f"jepa_target_source='teacher' requires '{jepa_teacher_target_key}' in every dataset record."
             )
 
         return collated
@@ -568,12 +569,14 @@ def train(cfg: dict) -> dict:
             f"Unsupported jepa_target_source: {jepa_target_source}. Use 'student' or 'teacher'."
         )
     jepa_target_pool = str(cfg.get("jepa_target_pool", "last"))
+    jepa_teacher_target_key = str(cfg.get("jepa_teacher_target_key", "teacher_s_emb"))
     jepa_temperature = float(cfg.get("jepa_temperature", 0.1))
 
     collate_fn = make_collate_fn(
         tokenizer.pad_token_id,
         pred_token_ids,
         jepa_target_source=jepa_target_source,
+        jepa_teacher_target_key=jepa_teacher_target_key,
     )
     batch_size = int(cfg.get("batch_size", 2))
     grad_accum = int(cfg.get("grad_accum_steps", 8))
@@ -598,11 +601,11 @@ def train(cfg: dict) -> dict:
     teacher_target_mean: torch.Tensor | None = None
     if jepa_weight > 0.0 and jepa_target_source == "teacher":
         sample0 = train_ds[0]
-        if "teacher_s_emb" not in sample0:
+        if jepa_teacher_target_key not in sample0:
             raise ValueError(
-                "jepa_target_source='teacher' requires 'teacher_s_emb' in teacher cache records."
+                f"jepa_target_source='teacher' requires '{jepa_teacher_target_key}' in teacher cache records."
             )
-        teacher_hidden_dim = int(sample0["teacher_s_emb"].shape[-1])
+        teacher_hidden_dim = int(sample0[jepa_teacher_target_key].shape[-1])
         student_hidden_dim = int(model.config.hidden_size)
         jepa_proj = build_jepa_projection(
             student_hidden_dim=student_hidden_dim,
@@ -612,7 +615,7 @@ def train(cfg: dict) -> dict:
         )
         if jepa_center_target:
             teacher_target_mean = torch.stack(
-                [rec["teacher_s_emb"].float() for rec in train_ds], dim=0
+                [rec[jepa_teacher_target_key].float() for rec in train_ds], dim=0
             ).mean(dim=0).to(device=device, dtype=torch.float32)
             torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
 

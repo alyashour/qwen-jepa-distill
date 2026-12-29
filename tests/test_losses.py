@@ -332,3 +332,24 @@ def test_ce_and_kl_are_invariant_to_microbatch_size_with_variable_lengths():
             + compute_topk_kl_loss(s_logits[1:2], topk_ids[1:2], topk_vals[1:2], mask[1:2], temperature=2.0, kl_type=kl_type)
         )
         assert abs(kl_bs2.item() - kl_bs1_mean.item()) < 1e-5
+
+
+def test_collate_custom_teacher_target_key():
+    mean_vec = torch.arange(12, dtype=torch.float16)
+    eos_vec = torch.zeros(12, dtype=torch.float16)
+    rec = {
+        "prompt_ids": torch.tensor([1, 2], dtype=torch.int32),
+        "solution_ids": torch.tensor([3, 4], dtype=torch.int32),
+        "topk_ids": torch.zeros((2, 4), dtype=torch.int32),
+        "topk_logprobs": torch.zeros((2, 4), dtype=torch.float16),
+        "teacher_s_emb": eos_vec,
+        "teacher_s_mean_emb": mean_vec,
+    }
+    collate = make_collate_fn(
+        pad_token_id=0,
+        pred_token_ids=[30, 31],
+        jepa_target_source="teacher",
+        jepa_teacher_target_key="teacher_s_mean_emb",
+    )
+    batch = collate([rec])
+    assert torch.allclose(batch["teacher_s_emb"][0], mean_vec.float())

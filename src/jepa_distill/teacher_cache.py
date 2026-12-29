@@ -122,9 +122,12 @@ def extract_teacher_record(
     log_probs = F.log_softmax(sol_pred_logits, dim=-1)
     topk_vals, topk_ids = torch.topk(log_probs, k=topk, dim=-1)
 
-    # Pooled teacher embeddings for Linear CKA representation alignment
+    # Pooled teacher embeddings for Linear CKA & Predictive Latent Distillation
     q_emb = last_hidden[prompt_len - 1].detach().to(torch.float16).cpu()
     s_emb = last_hidden[-1].detach().to(torch.float16).cpu()
+    # Mean-pooled solution hidden states excluding the final <eos> token
+    sol_end = len(full_ids) - 1 if len(sol_ids) > 1 else len(full_ids)
+    s_mean_emb = last_hidden[prompt_len:sol_end].float().mean(dim=0).detach().to(torch.float16).cpu()
 
     return {
         "example_id": example.example_id,
@@ -137,7 +140,80 @@ def extract_teacher_record(
         "topk_logprobs": topk_vals.to(torch.float16).cpu(),  # [sol_len, K]
         "teacher_q_emb": q_emb,
         "teacher_s_emb": s_emb,
+        "teacher_s_mean_emb": s_mean_emb,
     }
+
+
+@torch.inference_mode()
+def augment_teacher_cache_mean_emb(
+    model_id: str,
+    cache_dir: Path,
+    batch_size: int = 8,
+) -> dict:
+    """Add mean-pooled non-<eos> `teacher_s_mean_emb` to existing teacher cache shards.
+
+    Runs only `model.model` (skipping `lm_head`) in mini-batches so existing Top-K
+    logits and embeddings are preserved untouched while caching runs ~3x faster.
+    """
+    manifest_path = cache_dir / "manifest.json"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Teacher cache manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text())
+
+    model, tokenizer = load_teacher_4bit(model_id)
+    pad_id = tokenizer.pad_token_id
+    device = next(model.parameters()).device
+
+    total_updated = 0
+    for shard_name in tqdm(manifest["shards"], desc="Augmenting shards with teacher_s_mean_emb"):
+        shard_path = cache_dir / shard_name
+        records: list[dict] = torch.load(shard_path, weights_only=False)
+
+        for start in range(0, len(records), batch_size):
+            chunk = records[start : start + batch_size]
+            full_seqs = []
+            p_lens = []
+            s_lens = []
+            for rec in chunk:
+                p_ids = rec["prompt_ids"].long()
+                s_ids = rec["solution_ids"].long()
+                full_seqs.append(torch.cat([p_ids, s_ids], dim=0))
+                p_lens.append(len(p_ids))
+                s_lens.append(len(s_ids))
+
+            max_len = max(len(x) for x in full_seqs)
+            input_ids = torch.full((len(chunk), max_len), pad_id, dtype=torch.long, device=device)
+            attention_mask = torch.zeros((len(chunk), max_len), dtype=torch.long, device=device)
+            for i, seq in enumerate(full_seqs):
+                input_ids[i, : len(seq)] = seq.to(device)
+                attention_mask[i, : len(seq)] = 1
+
+            out = model.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            hidden = out.last_hidden_state  # [B, T, D_teacher]
+
+            for i, rec in enumerate(chunk):
+                p_len = p_lens[i]
+                s_len = s_lens[i]
+                # Exclude the final <eos> token when solution has >1 token
+                end = p_len + s_len - 1 if s_len > 1 else p_len + s_len
+                mean_emb = hidden[i, p_len:end].float().mean(dim=0).detach().to(torch.float16).cpu()
+                rec["teacher_s_mean_emb"] = mean_emb
+                total_updated += 1
+
+        tmp_path = shard_path.with_suffix(".pt.tmp")
+        torch.save(records, tmp_path)
+        tmp_path.replace(shard_path)
+
+    peak_vram_gb = (
+        torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+    )
+    manifest["has_teacher_s_mean_emb"] = True
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    print(
+        f"Augmented {total_updated} records in {cache_dir} with teacher_s_mean_emb "
+        f"(peak VRAM: {peak_vram_gb:.2f} GiB)"
+    )
+    return manifest
 
 
 def build_teacher_cache(
@@ -233,20 +309,33 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use rejection-sampled teacher generations instead of gold GSM8K solutions.",
     )
+    p.add_argument(
+        "--augment-mean-emb",
+        action="store_true",
+        help="Add mean-pooled non-<eos> teacher_s_mean_emb to existing shards in --output-dir.",
+    )
+    p.add_argument("--batch-size", type=int, default=8, help="Batch size for --augment-mean-emb.")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    build_teacher_cache(
-        model_id=args.teacher_model,
-        output_dir=args.output_dir,
-        split=args.split,
-        max_samples=args.max_samples,
-        topk=args.topk,
-        max_seq_len=args.max_seq_len,
-        shard_size=args.shard_size,
-        generate_solutions=args.generate_solutions,
-        seed=args.seed,
-    )
+    if args.augment_mean_emb:
+        augment_teacher_cache_mean_emb(
+            model_id=args.teacher_model,
+            cache_dir=args.output_dir,
+            batch_size=args.batch_size,
+        )
+    else:
+        build_teacher_cache(
+            model_id=args.teacher_model,
+            output_dir=args.output_dir,
+            split=args.split,
+            max_samples=args.max_samples,
+            topk=args.topk,
+            max_seq_len=args.max_seq_len,
+            shard_size=args.shard_size,
+            generate_solutions=args.generate_solutions,
+            seed=args.seed,
+        )
