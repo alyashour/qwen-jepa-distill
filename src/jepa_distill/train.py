@@ -249,6 +249,41 @@ def build_jepa_projection(
     return proj
 
 
+def fit_teacher_pca(
+    embeddings: torch.Tensor,
+    pca_dim: int,
+    whiten_power: float = 0.5,
+    eps: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fit train-only centering mean and top-k (optionally gently whitened) PCA matrix.
+
+    Args:
+        embeddings: [N, D] training teacher target embeddings.
+        pca_dim: Number of top principal components k to retain.
+        whiten_power: 0.0 for pure PCA projection, 0.5 for gentle sqrt whitening,
+            1.0 for full variance whitening.
+        eps: Numerical floor added to component variances before whitening.
+
+    Returns:
+        mean_vec: [D] float32 training mean.
+        pca_matrix: [D, k] float32 projection matrix such that `(x - mean_vec) @ pca_matrix`
+            maps teacher vectors into the compressed k-dim target space.
+    """
+    x = embeddings.detach().float()
+    mean_vec = x.mean(dim=0)
+    xc = x - mean_vec
+    _, sv, vh = torch.linalg.svd(xc, full_matrices=False)
+    k = min(int(pca_dim), vh.size(0))
+    components = vh[:k]  # [k, D]
+    if whiten_power > 0.0:
+        var = (sv[:k] ** 2) / max(1, xc.size(0) - 1)
+        scale = (var + eps).pow(-0.5 * float(whiten_power))
+        pca_matrix = (components * scale.unsqueeze(1)).T.contiguous()
+    else:
+        pca_matrix = components.T.contiguous()
+    return mean_vec, pca_matrix
+
+
 def extract_solution_logits(
     logits: torch.Tensor,
     prompt_lens: torch.Tensor,
@@ -324,6 +359,8 @@ def compute_and_backward_losses(
     jepa_proj: nn.Module | None = None,
     collect_embeddings: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None,
     teacher_target_mean: torch.Tensor | None = None,
+    teacher_pca_matrix: torch.Tensor | None = None,
+    jepa_student_layer_idx: int = -1,
 ) -> dict[str, float]:
     """Run forward passes and (optionally) sequential backward passes for low VRAM.
 
@@ -395,10 +432,23 @@ def compute_and_backward_losses(
             target_emb = batch["teacher_s_emb"].to(device=device, dtype=torch.float32)
             if teacher_target_mean is not None:
                 target_emb = target_emb - teacher_target_mean
+            if teacher_pca_matrix is not None:
+                target_emb = target_emb @ teacher_pca_matrix
 
             # View 1 (with gradient): Question + [PRED]_1..k -> project into teacher space
-            v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
-            pred_emb = v1_out.last_hidden_state[row_idx, v1_last]
+            use_mid_layer = jepa_student_layer_idx != -1
+            v1_out = model.model(
+                input_ids=v1_ids,
+                attention_mask=v1_mask,
+                output_hidden_states=use_mid_layer,
+                use_cache=False,
+            )
+            v1_h = (
+                v1_out.hidden_states[jepa_student_layer_idx]
+                if use_mid_layer
+                else v1_out.last_hidden_state
+            )
+            pred_emb = v1_h[row_idx, v1_last]
             proj_dtype = next(jepa_proj.parameters()).dtype
             pred_for_loss = jepa_proj(pred_emb.to(proj_dtype))
         elif jepa_target_source == "student":
@@ -465,6 +515,8 @@ def evaluate_validation(
     jepa_target_source: str = "student",
     jepa_proj: nn.Module | None = None,
     teacher_target_mean: torch.Tensor | None = None,
+    teacher_pca_matrix: torch.Tensor | None = None,
+    jepa_student_layer_idx: int = -1,
 ) -> dict[str, float]:
     model.eval()
     if jepa_proj is not None:
@@ -491,6 +543,8 @@ def evaluate_validation(
             jepa_proj=jepa_proj,
             collect_embeddings=(val_pred_embs, val_target_embs),
             teacher_target_mean=teacher_target_mean,
+            teacher_pca_matrix=teacher_pca_matrix,
+            jepa_student_layer_idx=jepa_student_layer_idx,
         )
         for k, v in m.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -597,8 +651,12 @@ def train(cfg: dict) -> dict:
     )
 
     jepa_center_target = bool(cfg.get("jepa_center_target", False))
+    jepa_pca_dim = cfg.get("jepa_pca_dim", None)
+    jepa_pca_whiten_power = float(cfg.get("jepa_pca_whiten_power", 0.5))
+    jepa_student_layer_idx = int(cfg.get("jepa_student_layer_idx", -1))
     jepa_proj: nn.Linear | None = None
     teacher_target_mean: torch.Tensor | None = None
+    teacher_pca_matrix: torch.Tensor | None = None
     if jepa_weight > 0.0 and jepa_target_source == "teacher":
         sample0 = train_ds[0]
         if jepa_teacher_target_key not in sample0:
@@ -607,17 +665,33 @@ def train(cfg: dict) -> dict:
             )
         teacher_hidden_dim = int(sample0[jepa_teacher_target_key].shape[-1])
         student_hidden_dim = int(model.config.hidden_size)
-        jepa_proj = build_jepa_projection(
-            student_hidden_dim=student_hidden_dim,
-            teacher_hidden_dim=teacher_hidden_dim,
-            device=device,
-            dtype=dtype,
-        )
-        if jepa_center_target:
+        proj_out_dim = teacher_hidden_dim
+        if jepa_pca_dim is not None:
+            all_targets = torch.stack(
+                [rec[jepa_teacher_target_key].float() for rec in train_ds], dim=0
+            )
+            mean_cpu, pca_cpu = fit_teacher_pca(
+                all_targets,
+                pca_dim=int(jepa_pca_dim),
+                whiten_power=jepa_pca_whiten_power,
+            )
+            teacher_target_mean = mean_cpu.to(device=device, dtype=torch.float32)
+            teacher_pca_matrix = pca_cpu.to(device=device, dtype=torch.float32)
+            proj_out_dim = int(teacher_pca_matrix.shape[-1])
+            torch.save(mean_cpu, output_dir / "teacher_target_mean.pt")
+            torch.save(pca_cpu, output_dir / "teacher_pca_matrix.pt")
+        elif jepa_center_target:
             teacher_target_mean = torch.stack(
                 [rec[jepa_teacher_target_key].float() for rec in train_ds], dim=0
             ).mean(dim=0).to(device=device, dtype=torch.float32)
             torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
+
+        jepa_proj = build_jepa_projection(
+            student_hidden_dim=student_hidden_dim,
+            teacher_hidden_dim=proj_out_dim,
+            device=device,
+            dtype=dtype,
+        )
 
     trainable_params = list(model.parameters())
     if jepa_proj is not None:
@@ -692,6 +766,8 @@ def train(cfg: dict) -> dict:
                 jepa_proj=jepa_proj,
                 collect_embeddings=(accum_pred_embs, accum_target_embs),
                 teacher_target_mean=teacher_target_mean,
+                teacher_pca_matrix=teacher_pca_matrix,
+                jepa_student_layer_idx=jepa_student_layer_idx,
             )
 
             for k, v in m.items():
@@ -757,6 +833,8 @@ def train(cfg: dict) -> dict:
             jepa_target_source=jepa_target_source,
             jepa_proj=jepa_proj,
             teacher_target_mean=teacher_target_mean,
+            teacher_pca_matrix=teacher_pca_matrix,
+            jepa_student_layer_idx=jepa_student_layer_idx,
         )
         val_row = {
             "type": "val",

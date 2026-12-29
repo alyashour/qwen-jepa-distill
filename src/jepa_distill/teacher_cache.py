@@ -79,6 +79,39 @@ def generate_teacher_solution(
 
 
 @torch.inference_mode()
+def generate_teacher_solutions_batched(
+    model,
+    tokenizer,
+    questions: list[str],
+    batch_size: int = 16,
+    max_new_tokens: int = 384,
+) -> list[str]:
+    """Generate concise greedy solutions from the teacher in batches."""
+    orig_padding_side = tokenizer.padding_side
+    tokenizer.padding_side = "left"
+    generations: list[str] = []
+    try:
+        for start in tqdm(range(0, len(questions), batch_size), desc="Generating teacher solutions"):
+            chunk = questions[start : start + batch_size]
+            prompts = [format_prompt(q) for q in chunk]
+            inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
+            prompt_width = inputs["input_ids"].shape[1]
+            out = model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+            )
+            for row in out:
+                gen_ids = row[prompt_width:]
+                generations.append(tokenizer.decode(gen_ids, skip_special_tokens=True).strip())
+    finally:
+        tokenizer.padding_side = orig_padding_side
+    return generations
+
+
+@torch.inference_mode()
 def extract_teacher_record(
     model,
     tokenizer,
@@ -86,6 +119,8 @@ def extract_teacher_record(
     solution_text: str,
     topk: int = 64,
     max_seq_len: int = 512,
+    teacher_layer_idx: int = 28,
+    tail_tokens: int = 12,
 ) -> dict:
     """Run one teacher forward pass and extract Top-K log-probs + view embeddings.
 
@@ -129,6 +164,14 @@ def extract_teacher_record(
     sol_end = len(full_ids) - 1 if len(sol_ids) > 1 else len(full_ids)
     s_mean_emb = last_hidden[prompt_len:sol_end].float().mean(dim=0).detach().to(torch.float16).cpu()
 
+    # Upper-middle teacher layer reasoning delta: mean(last `tail_tokens` non-EOS) - question_end
+    mid_idx = min(teacher_layer_idx, len(outputs.hidden_states) - 1)
+    mid_hidden = outputs.hidden_states[mid_idx][0]
+    q_mid = mid_hidden[prompt_len - 1].float()
+    tail_start = max(prompt_len, sol_end - max(1, tail_tokens))
+    tail_mid = mid_hidden[tail_start:sol_end].float().mean(dim=0)
+    s_delta_mid_emb = (tail_mid - q_mid).detach().to(torch.float16).cpu()
+
     return {
         "example_id": example.example_id,
         "question": example.question,
@@ -141,6 +184,7 @@ def extract_teacher_record(
         "teacher_q_emb": q_emb,
         "teacher_s_emb": s_emb,
         "teacher_s_mean_emb": s_mean_emb,
+        "teacher_s_delta_mid_emb": s_delta_mid_emb,
     }
 
 
@@ -225,6 +269,10 @@ def build_teacher_cache(
     max_seq_len: int = 512,
     shard_size: int = 500,
     generate_solutions: bool = False,
+    gen_batch_size: int = 16,
+    gen_max_new_tokens: int = 384,
+    teacher_layer_idx: int = 28,
+    tail_tokens: int = 12,
     seed: int = 42,
 ) -> dict:
     """Cache teacher outputs into resumable sharded .pt files."""
@@ -232,22 +280,45 @@ def build_teacher_cache(
     examples = load_math_dataset("gsm8k", split=split, max_samples=max_samples, seed=seed)
     model, tokenizer = load_teacher_4bit(model_id)
 
+    solutions: list[str] = [ex.solution for ex in examples]
+    teacher_accepted = 0
+    if generate_solutions:
+        gen_path = output_dir / "generated_solutions.json"
+        if gen_path.exists():
+            saved = json.loads(gen_path.read_text())
+            if len(saved) == len(examples):
+                raw_gens = saved
+                print(f"Loaded {len(raw_gens)} cached teacher generations from {gen_path}")
+            else:
+                raw_gens = generate_teacher_solutions_batched(
+                    model, tokenizer, [ex.question for ex in examples],
+                    batch_size=gen_batch_size, max_new_tokens=gen_max_new_tokens,
+                )
+                gen_path.write_text(json.dumps(raw_gens))
+        else:
+            raw_gens = generate_teacher_solutions_batched(
+                model, tokenizer, [ex.question for ex in examples],
+                batch_size=gen_batch_size, max_new_tokens=gen_max_new_tokens,
+            )
+            gen_path.write_text(json.dumps(raw_gens))
+
+        for i, (ex, gen) in enumerate(zip(examples, raw_gens)):
+            pred_ans = extract_numerical_answer(gen)
+            if answers_match(pred_ans, ex.answer) and "####" in gen:
+                solutions[i] = gen
+                teacher_accepted += 1
+        print(
+            f"Teacher rejection sampling accepted {teacher_accepted}/{len(examples)} "
+            f"({teacher_accepted / max(1, len(examples)) * 100:.1f}%) generated solutions."
+        )
+
     shards: list[str] = []
     buffer: list[dict] = []
     shard_idx = 0
-    teacher_accepted = 0
     total_processed = 0
 
-    pbar = tqdm(examples, desc=f"Caching teacher ({model_id})")
-    for ex in pbar:
-        sol_text = ex.solution
-        if generate_solutions:
-            gen = generate_teacher_solution(model, tokenizer, ex.question)
-            pred_ans = extract_numerical_answer(gen)
-            if answers_match(pred_ans, ex.answer):
-                sol_text = gen
-                teacher_accepted += 1
-
+    pbar = tqdm(zip(examples, solutions), total=len(examples), desc=f"Caching teacher ({model_id})")
+    for ex, sol_text in pbar:
         record = extract_teacher_record(
             model=model,
             tokenizer=tokenizer,
@@ -255,6 +326,8 @@ def build_teacher_cache(
             solution_text=sol_text,
             topk=topk,
             max_seq_len=max_seq_len,
+            teacher_layer_idx=teacher_layer_idx,
+            tail_tokens=tail_tokens,
         )
         buffer.append(record)
         total_processed += 1
@@ -287,6 +360,10 @@ def build_teacher_cache(
         "max_seq_len": max_seq_len,
         "generate_solutions": generate_solutions,
         "teacher_accepted": teacher_accepted,
+        "teacher_layer_idx": teacher_layer_idx,
+        "tail_tokens": tail_tokens,
+        "has_teacher_s_mean_emb": True,
+        "has_teacher_s_delta_mid_emb": True,
         "peak_vram_gb": round(peak_vram_gb, 3),
         "shards": shards,
     }
@@ -307,8 +384,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--generate-solutions",
         action="store_true",
-        help="Use rejection-sampled teacher generations instead of gold GSM8K solutions.",
+        help="Use batched rejection-sampled teacher generations instead of gold GSM8K solutions.",
     )
+    p.add_argument("--gen-batch-size", type=int, default=16, help="Batch size for --generate-solutions.")
+    p.add_argument("--gen-max-new-tokens", type=int, default=384, help="Max new tokens for --generate-solutions.")
+    p.add_argument("--teacher-layer-idx", type=int, default=28, help="Teacher layer index for delta-mid target.")
+    p.add_argument("--tail-tokens", type=int, default=12, help="Number of non-EOS tail tokens to average for delta-mid.")
     p.add_argument(
         "--augment-mean-emb",
         action="store_true",
@@ -337,5 +418,9 @@ if __name__ == "__main__":
             max_seq_len=args.max_seq_len,
             shard_size=args.shard_size,
             generate_solutions=args.generate_solutions,
+            gen_batch_size=args.gen_batch_size,
+            gen_max_new_tokens=args.gen_max_new_tokens,
+            teacher_layer_idx=args.teacher_layer_idx,
+            tail_tokens=args.tail_tokens,
             seed=args.seed,
         )

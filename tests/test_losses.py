@@ -17,6 +17,7 @@ from jepa_distill.train import (
     build_jepa_projection,
     build_optimizer,
     compute_and_backward_losses,
+    fit_teacher_pca,
     make_collate_fn,
 )
 
@@ -353,3 +354,80 @@ def test_collate_custom_teacher_target_key():
     )
     batch = collate([rec])
     assert torch.allclose(batch["teacher_s_emb"][0], mean_vec.float())
+
+
+def test_fit_teacher_pca_and_student_mid_layer_isolation():
+    torch.manual_seed(101)
+    # 64 samples in 32-dim space with strong shared mean + skewed variance
+    shared = torch.ones(32) * 5.0
+    raw = shared + torch.randn(64, 32) * torch.linspace(4.0, 0.2, 32)
+    mean_vec, pca_mat = fit_teacher_pca(raw, pca_dim=8, whiten_power=0.5)
+    assert mean_vec.shape == (32,)
+    assert pca_mat.shape == (32, 8)
+    compressed = (raw - mean_vec) @ pca_mat
+    assert compressed.shape == (64, 8)
+    assert abs(compute_off_diag_cos_sim(compressed)) < 0.05
+
+    # Verify student mid-layer alignment routes JEPA gradient only to layers <= idx
+    class _TwoLayerBackbone(nn.Module):
+        def __init__(self, vocab_size: int = 32, hidden_size: int = 16) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab_size, hidden_size)
+            self.layer1 = nn.Linear(hidden_size, hidden_size)
+            self.layer2 = nn.Linear(hidden_size, hidden_size)
+
+        def forward(self, input_ids, attention_mask=None, output_hidden_states=False, use_cache=False):
+            h0 = self.embed(input_ids)
+            h1 = self.layer1(h0)
+            h2 = self.layer2(h1)
+            hs = (h0, h1, h2) if output_hidden_states else None
+            return types.SimpleNamespace(last_hidden_state=h2, hidden_states=hs)
+
+    class _TwoLayerLM(nn.Module):
+        def __init__(self, vocab_size: int = 32, hidden_size: int = 16) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(hidden_size=hidden_size)
+            self.model = _TwoLayerBackbone(vocab_size, hidden_size)
+            self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+
+        def forward(self, input_ids, attention_mask=None, use_cache=False):
+            h = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=use_cache).last_hidden_state
+            return types.SimpleNamespace(logits=self.lm_head(h))
+
+    model = _TwoLayerLM()
+    jepa_proj = build_jepa_projection(16, 8)
+    rec = {
+        "prompt_ids": torch.tensor([1, 2, 3], dtype=torch.int32),
+        "solution_ids": torch.tensor([4, 5, 6], dtype=torch.int32),
+        "topk_ids": torch.randint(0, 32, (3, 4), dtype=torch.int32),
+        "topk_logprobs": F.log_softmax(torch.randn(3, 4), dim=-1).to(torch.float16),
+        "teacher_s_delta_mid_emb": raw[0].to(torch.float16),
+    }
+    collate = make_collate_fn(
+        pad_token_id=0,
+        pred_token_ids=[30, 31],
+        jepa_target_source="teacher",
+        jepa_teacher_target_key="teacher_s_delta_mid_emb",
+    )
+    batch = collate([rec])
+
+    # Run CE/KL forward without backward, then JEPA backward only at student layer 1
+    model.zero_grad(set_to_none=True)
+    jepa_proj.zero_grad(set_to_none=True)
+    compute_and_backward_losses(
+        model=model,
+        batch=batch,
+        kd_alpha=0.0,
+        temperature=2.0,
+        kl_type="reverse",
+        jepa_weight=0.5,
+        device=torch.device("cpu"),
+        do_backward=True,
+        jepa_target_source="teacher",
+        jepa_proj=jepa_proj,
+        teacher_target_mean=mean_vec,
+        teacher_pca_matrix=pca_mat,
+        jepa_student_layer_idx=1,
+    )
+    assert jepa_proj.weight.grad is not None and jepa_proj.weight.grad.abs().sum().item() > 0
+    assert model.model.layer1.weight.grad is not None and model.model.layer1.weight.grad.abs().sum().item() > 0
