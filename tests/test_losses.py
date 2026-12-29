@@ -301,3 +301,34 @@ def test_teacher_target_mean_centering_removes_shared_direction():
             teacher_target_mean=mean_vec,
         )
     assert abs(compute_off_diag_cos_sim(tgt_buf)) < 0.1
+
+
+def test_ce_and_kl_are_invariant_to_microbatch_size_with_variable_lengths():
+    torch.manual_seed(42)
+    vocab, k_top = 64, 8
+    logits = torch.randn(2, 7, vocab)
+    # Example 0 has 5 valid solution tokens; Example 1 has only 2 valid tokens
+    labels = torch.tensor(
+        [
+            [-100, 1, 2, 3, 4, 5, -100],
+            [-100, -100, -100, -100, 6, 7, -100],
+        ]
+    )
+    ce_bs2 = compute_ce_loss(logits, labels)
+    ce_bs1_mean = 0.5 * (
+        compute_ce_loss(logits[0:1], labels[0:1]) + compute_ce_loss(logits[1:2], labels[1:2])
+    )
+    assert abs(ce_bs2.item() - ce_bs1_mean.item()) < 1e-6
+
+    s_logits = torch.randn(2, 5, vocab)
+    t_log_probs = F.log_softmax(torch.randn(2, 5, vocab), dim=-1)
+    topk_vals, topk_ids = torch.topk(t_log_probs, k=k_top, dim=-1)
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 0, 0, 0]], dtype=torch.float32)
+
+    for kl_type in ("forward", "reverse"):
+        kl_bs2 = compute_topk_kl_loss(s_logits, topk_ids, topk_vals, mask, temperature=2.0, kl_type=kl_type)
+        kl_bs1_mean = 0.5 * (
+            compute_topk_kl_loss(s_logits[0:1], topk_ids[0:1], topk_vals[0:1], mask[0:1], temperature=2.0, kl_type=kl_type)
+            + compute_topk_kl_loss(s_logits[1:2], topk_ids[1:2], topk_vals[1:2], mask[1:2], temperature=2.0, kl_type=kl_type)
+        )
+        assert abs(kl_bs2.item() - kl_bs1_mean.item()) < 1e-5

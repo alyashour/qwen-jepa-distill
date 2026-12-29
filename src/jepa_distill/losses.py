@@ -7,17 +7,25 @@ import torch.nn.functional as F
 
 
 def compute_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Standard shifted causal next-token cross-entropy loss.
+    """Example-averaged shifted causal next-token cross-entropy loss.
 
     Prompt tokens and padding positions must be marked with -100 in `labels`.
+    Averaging valid tokens per example before averaging across the batch ensures
+    exact mathematical invariance across micro-batch sizes (e.g., batch_size=1
+    with grad_accum=16 vs. batch_size=4 with grad_accum=4).
     """
     shift_logits = logits[:, :-1, :].contiguous()
     shift_labels = labels[:, 1:].contiguous()
-    return F.cross_entropy(
+    per_tok = F.cross_entropy(
         shift_logits.view(-1, shift_logits.size(-1)).float(),
         shift_labels.view(-1),
         ignore_index=-100,
-    )
+        reduction="none",
+    ).view(shift_labels.shape)
+    valid = (shift_labels != -100).float()
+    per_ex = (per_tok * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+    has_tokens = valid.sum(dim=1) > 0
+    return per_ex[has_tokens].mean() if has_tokens.any() else per_ex.sum() * 0.0
 
 
 def compute_topk_kl_loss(
@@ -82,8 +90,9 @@ def compute_topk_kl_loss(
     per_tok_kl = per_tok_kl.clamp(min=0.0) * (tau * tau)
 
     mask_f = mask.float()
-    denom = mask_f.sum().clamp(min=1.0)
-    return (per_tok_kl * mask_f).sum() / denom
+    per_ex = (per_tok_kl * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
+    has_tokens = mask_f.sum(dim=1) > 0
+    return per_ex[has_tokens].mean() if has_tokens.any() else per_ex.sum() * 0.0
 
 
 def compute_jepa_loss(
