@@ -2,6 +2,12 @@
 
 | Run / File | Dataset | Rerank N | Accuracy (%) | Format Rate (%) | Tok/s |
 | :--- | :--- | ---: | ---: | ---: | ---: |
+| `full_iter4_qwen06b_kd_best_asdiv` | asdiv | 1 | 61.85% | 94.8% | 2145.4 |
+| `full_iter4_qwen06b_kd_best_gsm8k` | gsm8k | 1 | 47.23% | 91.0% | 1825.3 |
+| `full_iter4_qwen06b_kd_best_svamp` | svamp | 1 | 51.33% | 94.0% | 2085.7 |
+| `full_iter5_qwen06b_teacher_jepa_best_asdiv` | asdiv | 1 | 66.21% | 94.9% | 2140.1 |
+| `full_iter5_qwen06b_teacher_jepa_best_gsm8k` | gsm8k | 1 | 52.99% | 90.5% | 1825.1 |
+| `full_iter5_qwen06b_teacher_jepa_best_svamp` | svamp | 1 | 60.33% | 96.7% | 2076.7 |
 | `iter2_jepa_10ep_best_asdiv` | asdiv | 1 | 16.40% | 78.8% | 2722.5 |
 | `iter2_jepa_10ep_best_gsm8k` | gsm8k | 1 | 6.40% | 64.4% | 2635.4 |
 | `iter2_jepa_10ep_best_svamp` | svamp | 1 | 10.40% | 81.6% | 2840.5 |
@@ -32,6 +38,12 @@
 | `iter4_qwen06b_kd_last_asdiv` | asdiv | 1 | 61.20% | 94.8% | 1521.0 |
 | `iter4_qwen06b_kd_last_gsm8k` | gsm8k | 1 | 46.00% | 92.8% | 1407.9 |
 | `iter4_qwen06b_kd_last_svamp` | svamp | 1 | 51.20% | 94.0% | 1538.9 |
+| `iter5_qwen06b_teacher_jepa_best_asdiv` | asdiv | 1 | 68.40% | 95.6% | 1525.5 |
+| `iter5_qwen06b_teacher_jepa_best_gsm8k` | gsm8k | 1 | 54.00% | 92.4% | 1406.2 |
+| `iter5_qwen06b_teacher_jepa_best_svamp` | svamp | 1 | 58.40% | 96.8% | 1543.6 |
+| `iter5_qwen06b_teacher_jepa_last_asdiv` | asdiv | 1 | 66.40% | 93.2% | 1518.4 |
+| `iter5_qwen06b_teacher_jepa_last_gsm8k` | gsm8k | 1 | 53.60% | 92.4% | 1406.6 |
+| `iter5_qwen06b_teacher_jepa_last_svamp` | svamp | 1 | 58.00% | 94.4% | 1545.7 |
 | `jepa_100pct_asdiv` | asdiv | 1 | 5.20% | 52.4% | 1639.2 |
 | `jepa_100pct_gsm8k` | gsm8k | 1 | 2.40% | 38.0% | 1578.0 |
 | `jepa_100pct_rerank4_gsm8k` | gsm8k | 4 | 2.00% | 78.0% | 840.8 |
