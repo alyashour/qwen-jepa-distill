@@ -28,3 +28,12 @@ A pure JEPA has no text decoder, so it cannot write out `"Step 1: 12 * 5 = 60...
 - **Exact parameter parity:** At inference time, `[PRED]` tokens aren't needed for greedy generation—the Standard KD student ($\lambda = 0$) and LLM-JEPA student ($\lambda > 0$) have the **exact same 344M parameters**.
 - **Built-in collapse protection:** The LM/KD objective anchors the representation space so embeddings cannot collapse to a trivial constant, and we continuously monitor `embed_std` (per-dimension standard deviation across the batch) as a collapse alarm.
 - **Bonus Inference-Time Predictor Use (JEPA Latent Reranking):** If we sample $N$ candidate solutions, we *can* run `[Question + [PRED]]` once to get $\hat{z}_y$ and pick the candidate solution whose latent $z_{y_i}$ has the highest cosine similarity to $\hat{z}_y$!
+
+## Extension: Predictive Latent Distillation (PLD)
+When distilling from a larger teacher (`Qwen3-4B` $\to$ `Qwen3-0.6B`), standard self-target LLM-JEPA is bounded by the student's own representation quality on View 2. **Predictive Latent Distillation (PLD)** replaces the student View-2 target with the **frozen teacher's** mean-centered solution embedding:
+
+1. **View 1 only (no student View 2):** Pass `Question + [PRED]_1 ... [PRED]_k` through the student backbone to get `pred_emb` (dim `1024`).
+2. **Training-only bias-free projection:** Map `pred_emb` into teacher hidden space via `pred_proj = W @ pred_emb` (`nn.Linear(1024, 2560, bias=False)`). Keeping `bias=False` and linear prevents a bias shortcut or MLP from absorbing the mapping; the layer is dropped at inference time.
+3. **Train-mean centering:** Subtract the training-set mean $\mu$ from the frozen teacher embedding (`target = teacher_s_emb - mu`) before computing `1 - cos_sim(pred_proj, target)`. This removes the shared `<eos>` anisotropy direction (dropping off-diagonal target similarity from `0.966` to `0.0004`) so the student must predict problem-specific solution structure.
+
+In Iteration 5, PLD improved full-dataset accuracy over Standard KD by **+5.76 pts on GSM8K**, **+9.00 pts on SVAMP**, and **+4.36 pts on ASDiv** (+201 more solved problems out of 3,868) with zero inference overhead.

@@ -60,11 +60,36 @@ Combining the lessons of Iterations 1–3, we distilled `Qwen3-4B` into unpruned
 
 ---
 
+### Iteration 5: Predictive Latent Distillation (PLD) — Centered Frozen Teacher-Target JEPA
+
+Iteration 4 showed that self-target LLM-JEPA was bounded by `Qwen3-0.6B`'s own solution representations (`val_jepa = 0.036`, `53.5%` vs. `53.9%` 3-DS avg). In Iteration 5, we introduced **Predictive Latent Distillation (PLD)**:
+- **Frozen teacher target:** Replace the student View-2 pass with the pre-cached `Qwen3-4B` solution embedding (`teacher_s_emb`, dim `2560`), skipping View-2 compute completely.
+- **Training-only bias-free projection:** Map the student's `[PRED]` hidden state (`1024`) to teacher space (`2560`) via a single `nn.Linear(1024, 2560, bias=False)` dropped at inference time.
+- **Train-set mean-centering (`jepa_center_target: true`):** Initial diagnostics caught that raw `<eos>` `teacher_s_emb` vectors had `0.966` off-diagonal cosine similarity across unrelated problems, allowing a constant-mean shortcut (`pred_off_diag_sim = 0.999`, `jepa_cos_sim = 0.984 ≈ sqrt(0.968)`). Subtracting the training-set mean $\mu$ from `teacher_s_emb` dropped validation `teacher_off_diag_sim` to `0.00037` and forced genuine problem-specific prediction (`val jepa_cos_sim`: `0.211 -> 0.330 -> 0.364 -> 0.365`; `val pred_off_diag_sim`: `0.100 -> 0.053 -> 0.033 -> 0.017`).
+
+#### 250-Sample Dev Comparison (`Qwen3-0.6B`, 4 Epochs, Matched Hyperparameters)
+
+| Model (`Qwen3-0.6B`, 596M) | Best Val CE | Val KL (`best`) | GSM8K (ID) | SVAMP (OOD) | ASDiv (OOD) | 3-DS Avg | Probe $R^2$ (Ans Mag) | Linear CKA |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Standard KD (`best`)** | `0.7672` | `0.5973` | 46.4% | 52.0% | 63.2% | 53.9% | `-0.254` | `0.6548` |
+| **Self-Target LLM-JEPA (`best`)** | **`0.7643`** | `0.5970` | 45.2% | 54.8% | 60.4% | 53.5% | `-0.120` | `0.6526` |
+| **PLD (`best`, ep 3)** | `0.7665` | **`0.5918`** | **54.0%** | **58.4%** | **68.4%** | **60.3%** | **`+0.021`** | `0.6547` |
+| **PLD (`last`, ep 4)** | `0.7675` | `0.5939` | **53.6%** | **58.0%** | **66.4%** | **59.3%** | **`+0.057`** | `0.6523` |
+
+#### Full-Dataset Verification (3,868 Test Problems, `best` Checkpoints, `batch_size=32`)
+
+| Benchmark (Full Test Split) | Examples | Standard KD | **Predictive Latent Distillation (PLD)** | Gain | Speed (tok/s) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **GSM8K** (In-Distribution) | 1,319 | 47.23% (623) | **52.99%** (699) | **+5.76 pts** (+76) | `1,825` |
+| **SVAMP** (OOD) | 300 | 51.33% (154) | **60.33%** (181) | **+9.00 pts** (+27) | `2,077` |
+| **ASDiv** (OOD) | 2,249 | 61.85% (1,391) | **66.21%** (1,489) | **+4.36 pts** (+98) | `2,140` |
+| **Overall (Micro / Macro)** | **3,868** | **56.05% / 53.47%** | **61.25% / 59.84%** | **+5.20 / +6.37 pts** (+201) | — |
+
+---
+
 ## 4. Conclusions
 
-1. **Knowledge Distillation delivers massive compression gains:** Distilling `Qwen3-4B -> Qwen3-0.6B` boosted average accuracy from **20.5% $\to$ 53.9%** (**4.4×** on GSM8K: `10.8% -> 48.0%`) and nearly doubled Teacher CKA (`0.3376 -> 0.6548`), recovering ~70% of the 4B Teacher's accuracy at **6.7× fewer parameters** and **~10× faster inference** on a consumer 8 GiB GPU.
-2. **Mean-Pooled Cosine LLM-JEPA solved saturation cleanly:** `val_jepa` stayed active at `0.036` (`cos = 0.964`) across all 4 epochs without collapsing or hurting the `lm_head`.
-3. **LLM-JEPA on top of Soft-Logit KD shows targeted generalization gains, with overlap:**
-   - **JEPA outperformed Standard KD** on validation CE (`0.7643` vs `0.7672`), **SVAMP OOD perturbation robustness (+2.8% to +3.2%)**, and **late-epoch GSM8K (+2.0%, improving ep 3 $\to$ 4 while KD dipped)**.
-   - **Standard KD** outperformed on **ASDiv (+2.8% to +6.4%)**, trained **1.8× faster** (`35 min` vs `64 min`), and slightly edged the 3-dataset average (`53.9%` vs `53.5%`).
-   - **Core takeaway:** Teacher soft logits (`KL`) already provide strong semantic regularization (`CKA: 0.338 -> 0.655`), partially overlapping with JEPA's regularization benefit. A natural follow-up is a pure **SFT vs. SFT + JEPA** ablation (`kd_alpha = 0`) to measure JEPA's standalone gain when soft teacher logits are unavailable.
+1. **Predictive Latent Distillation (PLD) substantially outperforms Standard KD at identical inference cost:** Predicting a **mean-centered frozen `Qwen3-4B` solution embedding** from `Question + [PRED]` tokens solved **201 more problems across 3,868 full-split test items** (+5.76 pts GSM8K, +9.00 pts SVAMP, +4.36 pts ASDiv), achieved the lowest validation KL (`0.5918`), and flipped the frozen question-embedding answer-magnitude linear probe $R^2$ from negative (`-0.254`) to positive (`+0.021` `best`, `+0.057` `last`) with zero extra inference parameters or latency.
+2. **Frozen teacher targets overcome the self-target ceiling:** Self-target LLM-JEPA (Iteration 4) largely overlapped with soft-logit KD (`53.5%` vs. `53.9%` 3-DS avg) because `Qwen3-0.6B` was predicting its own limited representations. Aligning to `Qwen3-4B`'s frozen latent space both lifted accuracy by +6.4 points and removed the View-2 forward pass (cutting training time by 35% to **41.7 min** at `5.14 GiB` peak VRAM with `gradient_checkpointing: false`).
+3. **Mean-centering is critical when using `<eos>` teacher embeddings:** Off-diagonal cosine similarity diagnostics immediately exposed the `<eos>` anisotropy shortcut (`teacher_off_diag_sim = 0.966`), and subtracting the training-set mean cleanly eliminated it (`0.00037`) without re-caching.
+4. **Next steps:** Confirm variance with a second random seed, and test whether re-caching mean-pooled non-`<eos>` teacher solution embeddings improves PLD further beyond centered `<eos>` targets.

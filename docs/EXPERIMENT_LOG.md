@@ -160,3 +160,36 @@ A chronological engineering and scientific record of our iterations, changes, bu
    - **JEPA wins:** Lower `val_ce` (`0.7643` vs `0.7672`), **+2.8% to +3.2% OOD perturbation robustness on SVAMP** (`54.8%` vs `52.0%`; `54.4%` vs `51.2%`), **+2.0% late-epoch GSM8K** (`48.0%` vs `46.0%`, improving from ep 3 $\to$ 4 while KD dipped), and better answer-magnitude linear probe $R^2$ (`-0.120` vs `-0.254`).
    - **KD wins:** **+2.8% to +6.4% on ASDiv** (`63.2%` vs `60.4%`), 1.8× faster training (`35 min` vs `64 min`), and slightly higher 3-dataset average (`53.9%` vs `53.5%`).
 4. **Scientific answer to our research question:** When combined with **strong logit-level Knowledge Distillation**, soft teacher logits already provide heavy semantic regularization (`CKA: 0.338 -> 0.655`). Adding **Mean-Pooled Cosine LLM-JEPA** on top still yields measurable improvements in **validation perplexity, perturbation robustness (SVAMP), and late-epoch overfitting resistance (GSM8K)**, though its average accuracy gain largely overlaps with soft-logit KD at 1.8× the training wall-clock cost.
+
+---
+
+## Iteration 5: Predictive Latent Distillation (PLD) — Centered Frozen Teacher-Target JEPA
+
+### Motivation & Architectural Change
+Instead of having `Qwen3-0.6B` predict its own pooled View-2 solution embedding (Iteration 4), **Predictive Latent Distillation (PLD)** has the student read `Question + [PRED]_1 [PRED]_2`, project the `[PRED]` hidden state through a training-only bias-free linear layer (`nn.Linear(1024, 2560, bias=False)`), and predict the **frozen `Qwen3-4B` teacher's** cached `teacher_s_emb` (`jepa_target_source: teacher`). The student View-2 forward pass is removed completely, and the projection head is discarded at inference time.
+
+### Diagnostic Catch: Uncentered `<eos>` Shortcut & Mean-Centering Fix
+- **Invariant speedup:** Because View 2 was removed, disabling `gradient_checkpointing: false` and enabling `pin_memory=True` (keeping `batch_size: 1`, `grad_accum_steps: 16`, and `epochs: 4` strictly invariant) fit comfortably in **5.14 GiB** peak VRAM and cut training time by 35% (`2500.9s` / 41.7 min vs. `3864.5s` in Iteration 4).
+- **Early collapse catch (Step 214 of uncentered run):** Logging `pred_off_diag_sim` and `teacher_off_diag_sim` across the 16-sample gradient accumulation window revealed that raw `<eos>` `teacher_s_emb` vectors had `0.968` pairwise cosine similarity across unrelated problems. Even with `bias=False`, `pred_proj` converged to the constant mean direction (`pred_off_diag_sim = 0.9990`, `jepa_cos_sim = 0.984 ≈ sqrt(0.968)`, `jepa_loss = 0.016`).
+- **Fix (`jepa_center_target: true`):** Subtracting the training-set mean vector $\mu$ from `teacher_s_emb` (computed strictly on `train_ds` and applied to both train and validation targets) dropped validation `teacher_off_diag_sim` from **`0.96645` $\to$ `0.00037`**, with the problem-specific residual retaining ~18% of the original vector norm.
+
+### Validation Curve (`iter5_qwen06b_teacher_jepa`, Mean-Centered PLD)
+
+| Epoch | Step | `val ce_loss` | `val kl_loss` | `val jepa_cos_sim` | `val pred_off_diag_sim` | `val teacher_off_diag_sim` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 444 | `0.82362` | `0.71174` | `0.21050` | `0.10042` | `0.00037` |
+| 2 | 888 | `0.77659` | `0.62026` | `0.33028` | `0.05312` | `0.00037` |
+| 3 (`best`) | 1332 | **`0.76651`** | **`0.59180`** | `0.36363` | `0.03261` | `0.00037` |
+| 4 (`last`) | 1776 | `0.76748` | `0.59387` | **`0.36545`** | **`0.01661`** | `0.00037` |
+
+### Results: 250-Sample Dev Evals & Full-Dataset Verification (3,868 Problems)
+- **250-sample dev evals (`best` / `last`):**
+  - GSM8K (ID): **54.0% / 53.6%** (vs. Standard KD `46.4% / 46.0%`, Iter 4 JEPA `45.2% / 48.0%`)
+  - SVAMP (OOD): **58.4% / 58.0%** (vs. Standard KD `52.0% / 51.2%`, Iter 4 JEPA `54.8% / 54.4%`)
+  - ASDiv (OOD): **68.4% / 66.4%** (vs. Standard KD `63.2% / 61.2%`, Iter 4 JEPA `60.4% / 54.8%`)
+- **Full-dataset verification (`best` checkpoints, `batch_size=32`, identical inference speed):**
+  - **GSM8K (1,319):** `47.23%` (623) $\to$ **`52.99%` (699)** (**+5.76 pts**, +76 problems)
+  - **SVAMP (300):** `51.33%` (154) $\to$ **`60.33%` (181)** (**+9.00 pts**, +27 problems)
+  - **ASDiv (2,249):** `61.85%` (1,391) $\to$ **`66.21%` (1,489)** (**+4.36 pts**, +98 problems)
+  - **Combined (3,868):** `56.05%` micro / `53.47%` macro $\to$ **`61.25%` micro / `59.84%` macro** (**+201 more solved problems**).
+- **Latent Probes (400 samples):** Answer-magnitude linear probe $R^2$ flipped from `-0.2536` (Standard KD) and `-0.1204` (Iter 4 JEPA) to **`+0.0205`** (`best`) and **`+0.0567`** (`last`), while uncentered question-embedding Linear CKA stayed matched at `0.6547` (`best`).
