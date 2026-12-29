@@ -8,14 +8,14 @@ Every student run shares the same optimization setup: 4 epochs, `batch_size=1`, 
 
 Evaluated with greedy decoding (`batch_size=32`) on the full test splits using each run's best validation-CE checkpoint (Epoch 3):
 
-| Benchmark | Split | Examples | Standard KD | PLD Mean Non-`<eos>` (Iter 6) | **PLD Centered `<eos>` (Iter 5)** | Speed (tok/s) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | 52.24% (689) | **52.99%** (699) | 1,825 |
-| **SVAMP** | OOD | 300 | 51.33% (154) | 55.00% (165) | **60.33%** (181) | 2,077 |
-| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | 63.58% (1,430) | **66.21%** (1,489) | 2,140 |
-| **Overall (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **59.05% / 56.94%** | **61.25% / 59.84%** | |
+| Benchmark | Split | Examples | Standard KD | PLD Mean (Iter 6) | PLD Dual `[PRED]` (Iter 7A) | **PLD Centered `<eos>` (Iter 5)** | Speed (tok/s) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GSM8K** | In-distribution | 1,319 | 47.23% (623) | 52.24% (689) | 52.01% (686) | **52.99%** (699) | 1,825 |
+| **SVAMP** | OOD | 300 | 51.33% (154) | 55.00% (165) | 55.00% (165) | **60.33%** (181) | 2,077 |
+| **ASDiv** | OOD | 2,249 | 61.85% (1,391) | 63.58% (1,430) | 65.27% (1,468) | **66.21%** (1,489) | 2,140 |
+| **Overall (Micro / Macro)** | | **3,868** | **56.05% / 53.47%** | **59.05% / 56.94%** | **59.95% / 57.43%** | **61.25% / 59.84%** | |
 
-Both PLD variants beat Standard KD on every benchmark. Centered `<eos>` PLD beat mean-pooled non-`<eos>` PLD across the board as well, even though mean-pooled PLD achieved lower validation KL (`0.5866` vs `0.5918`) and slightly higher question-embedding Linear CKA (`0.6598` vs `0.6547`). Because mean-pooling averages early solution tokens alongside the final answer, it is easier to match from surface cues in the question. Centered `<eos>` sits right after the final answer at the end of the reasoning chain, so predicting it pushes the student to anticipate the completed reasoning outcome rather than early phrasing.
+All three PLD variants beat Standard KD on every benchmark. Splitting the target 50/50 between full-solution mean and centered `<eos>` (Iteration 7A) landed almost halfway between pure mean (59.1%) and pure centered `<eos>` (61.3%), showing that full-solution averaging dilutes the stronger post-reasoning `<eos>` signal even though it lowers validation KL (`0.5832`) and raises question-embedding Linear CKA (`0.6588`).
 
 ![Full-Dataset Comparison](../results/plots/full_dataset_comparison.png)
 
@@ -55,17 +55,6 @@ Frozen question embeddings from PLD are the only checkpoints that beat a mean-pr
 
 ![Representation Probes](../results/plots/representation_probes.png)
 
-## 5. Caveats & Next Iteration Options
+## 5. Caveats
 
-Results above are from a single seed (`seed=42`). Based on the Iteration 5 vs. Iteration 6 finding—that predicting the post-reasoning `<eos>` summary beat predicting the full-solution average on every math benchmark, while full-solution averaging gave lower validation KL and higher CKA—here are the candidate follow-ups for Iteration 7:
-
-- **Option A — Dual `[PRED]` Targets (Recommended first test):**  
-  Assign each of the two existing `[PRED]` tokens a distinct frozen teacher target, each with its own training-only bias-free linear head (`1024 -> 2560`): `[PRED]_1` predicts the centered whole-solution average (`teacher_s_mean_emb`) and `[PRED]_2` (which causally attends to `[PRED]_1`) predicts the centered final `<eos>` state (`teacher_s_emb`), with averaged cosine loss (`0.5 * loss_1 + 0.5 * loss_2`). Requires zero teacher re-caching since both embeddings are already on disk.
-- **Option B — Tail-Window Mean Pooling (Last $n$ Non-`<eos>` Tokens):**  
-  Mean-pool only the last $n$ solution tokens before `<eos>` (e.g., $n = 8$ or $16$, covering the final calculation step and `#### <answer>`), then train-mean center. This drops early restatement prose without relying on a single `<eos>` token. (Under cosine similarity, the sum and mean of the last $n$ tokens are mathematically identical because cosine similarity normalizes vector length.) Requires a ~7.5 min `Qwen3-4B` cache augmentation pass.
-- **Option C — Concatenated Teacher Target (`[centered_mean, centered_eos]`):**  
-  L2-normalize and concatenate both centered teacher targets into a single `5120`-dim vector predicted from `[PRED]_2` via one bias-free `1024 -> 5120` linear layer. Requires zero re-caching and tests whether a single joint target matches or beats splitting across two `[PRED]` tokens.
-- **Option D — Variance & Loss-Weight Checks:**  
-  Repeat centered `<eos>` PLD with a second random seed (e.g., `seed=123`) to quantify run-to-run variance, and sweep `jepa_weight` $\in \{0.25, 0.5, 1.0\}$ now that mean-centering raises the effective JEPA loss scale compared to uncentered runs.
-
-**Fast screening note:** Because validation CE and KL alone did not rank Iteration 5 above Iteration 6, any 1–2 epoch screening run should be evaluated with a quick 250-sample math eval on GSM8K, SVAMP, and ASDiv rather than judged on loss curves alone.
+- All runs above use a single random seed (`seed=42`). Repeating with a second seed is needed to quantify run-to-run variance.
