@@ -35,7 +35,7 @@ One detail mattered a lot. Raw `Qwen3-4B` `<eos>` embeddings already have `0.966
 # 1. Install dependencies (Python 3.12 + PyTorch cu128)
 uv sync --extra dev --python 3.12
 
-# 2. Run unit tests (16 tests)
+# 2. Run unit tests (13 tests)
 uv run pytest -v
 
 # 3. Cache offline Top-64 logits and embeddings from Qwen3-4B (~3.1 GB VRAM)
@@ -50,9 +50,8 @@ bash scripts/run_iter4.sh
 bash scripts/run_iter5.sh
 ```
 
-## Notes and docs
+## Results and plots
 
-- [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md): Full breakdown of all 5 iterations, including the earlier pruned 344M runs and the InfoNCE vs Cosine ablation.
-- [docs/EXPERIMENT_LOG.md](docs/EXPERIMENT_LOG.md): Chronological run log with validation curves, VRAM numbers, and failure diagnostics.
-- [docs/CONCEPT_SHEET.md](docs/CONCEPT_SHEET.md): Reference mapping each distillation and JEPA concept to the codebase.
-- Background notes: [Qwen3 architecture](docs/01_modern_llms_and_qwen3.md), [Knowledge Distillation](docs/02_knowledge_distillation.md), [JEPA, LLM-JEPA, and PLD](docs/03_jepa_and_llm_jepa.md).
+- [docs/RESULTS.md](docs/RESULTS.md): Full breakdown of the `Qwen3-0.6B` comparison, validation curves, `<eos>` mean-centering diagnostic, and representation probes.
+- [results/summary_table.md](results/summary_table.md): Generated summary tables from `scripts/analyze_results.py`.
+- Plots in [results/plots/](results/plots/): `full_dataset_comparison.png`, `qwen06b_ablation_overview.png`, `qwen06b_val_dynamics.png`, and `representation_probes.png`.

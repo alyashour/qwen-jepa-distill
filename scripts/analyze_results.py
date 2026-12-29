@@ -467,14 +467,24 @@ def write_summary_markdown(evals: dict[str, dict], probes: dict[str, dict], out_
         )
         lines.append("")
 
-    # 2. All evaluation runs appendix
+    # 2. Qwen3-0.6B & Teacher evaluation runs
+    relevant_prefixes = (
+        "full_iter4_qwen06b_",
+        "full_iter5_qwen06b_",
+        "iter4_qwen06b_",
+        "iter5_qwen06b_",
+        "qwen06b_init_",
+        "teacher_",
+    )
     lines += [
-        "## All Recorded Evaluations",
+        "## Qwen3-0.6B & Teacher Evaluations",
         "",
         "| Run / File | Dataset | N | Rerank N | Accuracy (%) | Format Rate (%) | Tok/s |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key in sorted(evals):
+        if not key.startswith(relevant_prefixes):
+            continue
         s = evals[key]
         lines.append(
             f"| `{s['file']}` | {s['dataset']} | {s.get('num_examples', '')} | {s.get('rerank_n', 1)} | "
