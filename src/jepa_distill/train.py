@@ -123,16 +123,26 @@ def make_collate_fn(
     pred_token_ids: list[int],
     jepa_target_source: str = "student",
     jepa_teacher_target_key: str = "teacher_s_emb",
+    jepa_teacher_target_keys: list[str] | None = None,
 ):
     """Build a batch collator producing LM/KD tensors and JEPA tensors.
 
     When `jepa_target_source == "teacher"`, View 2 tensors (`v2_ids`, `v2_mask`,
-    `v2_last_idx`) are omitted and `jepa_teacher_target_key` (default
-    `"teacher_s_emb"`) is required and stacked into `batch["teacher_s_emb"]`.
+    `v2_last_idx`) are omitted. For single-target PLD, `jepa_teacher_target_key`
+    is stacked into `batch["teacher_s_emb"]`. For multi-target Dual `[PRED]` PLD
+    (`len(jepa_teacher_target_keys) > 1`), each target is stacked into
+    `batch["teacher_targets"]` (`[B, M, D_teacher]`) alongside `v1_pred_indices`
+    (`[B, M]`) pointing to the last `M` `[PRED]` token positions.
     """
     if jepa_target_source not in ("student", "teacher"):
         raise ValueError(
             f"Unsupported jepa_target_source: {jepa_target_source}. Use 'student' or 'teacher'."
+        )
+    target_keys = list(jepa_teacher_target_keys) if jepa_teacher_target_keys else [jepa_teacher_target_key]
+    if len(target_keys) > len(pred_token_ids):
+        raise ValueError(
+            f"Need at least {len(target_keys)} [PRED] tokens for jepa_teacher_target_keys={target_keys}, "
+            f"got {len(pred_token_ids)}."
         )
 
     def collate(batch: list[dict]) -> dict[str, torch.Tensor]:
@@ -170,6 +180,8 @@ def make_collate_fn(
         v1_ids = torch.full((bsz, max_v1), pad_token_id, dtype=torch.long)
         v1_mask = torch.zeros((bsz, max_v1), dtype=torch.long)
         v1_last_idx = torch.zeros(bsz, dtype=torch.long)
+        num_targets = len(target_keys)
+        v1_pred_indices = torch.zeros((bsz, num_targets), dtype=torch.long)
 
         include_v2 = jepa_target_source == "student"
         if include_v2:
@@ -195,6 +207,8 @@ def make_collate_fn(
             v1_ids[i, : len(v1)] = v1
             v1_mask[i, : len(v1)] = 1
             v1_last_idx[i] = len(v1) - 1
+            for m in range(num_targets):
+                v1_pred_indices[i, m] = len(v1) - num_targets + m
 
             if include_v2:
                 v2 = v2_seqs[i]
@@ -214,6 +228,7 @@ def make_collate_fn(
             "v1_ids": v1_ids,
             "v1_mask": v1_mask,
             "v1_last_idx": v1_last_idx,
+            "v1_pred_indices": v1_pred_indices,
         }
 
         if include_v2:
@@ -221,15 +236,29 @@ def make_collate_fn(
             collated["v2_mask"] = v2_mask
             collated["v2_last_idx"] = v2_last_idx
 
-        has_teacher_emb = all(jepa_teacher_target_key in rec for rec in batch)
-        if has_teacher_emb:
-            collated["teacher_s_emb"] = torch.stack(
-                [rec[jepa_teacher_target_key].float() for rec in batch], dim=0
-            )
-        elif jepa_target_source == "teacher":
-            raise ValueError(
-                f"jepa_target_source='teacher' requires '{jepa_teacher_target_key}' in every dataset record."
-            )
+        if num_targets == 1:
+            key0 = target_keys[0]
+            has_teacher_emb = all(key0 in rec for rec in batch)
+            if has_teacher_emb:
+                collated["teacher_s_emb"] = torch.stack(
+                    [rec[key0].float() for rec in batch], dim=0
+                )
+            elif jepa_target_source == "teacher":
+                raise ValueError(
+                    f"jepa_target_source='teacher' requires '{key0}' in every dataset record."
+                )
+        else:
+            has_all = all(all(k in rec for k in target_keys) for rec in batch)
+            if has_all:
+                stacked = [
+                    torch.stack([rec[k].float() for k in target_keys], dim=0)
+                    for rec in batch
+                ]
+                collated["teacher_targets"] = torch.stack(stacked, dim=0)  # [B, M, D]
+            elif jepa_target_source == "teacher":
+                raise ValueError(
+                    f"jepa_target_source='teacher' requires all keys {target_keys} in every dataset record."
+                )
 
         return collated
 
@@ -388,6 +417,60 @@ def compute_and_backward_losses(
         if jepa_target_source == "teacher":
             if jepa_proj is None:
                 raise ValueError("jepa_proj must be provided when jepa_target_source='teacher'.")
+
+            # Multi-target Dual [PRED] PLD path (e.g., [PRED]_1 -> mean, [PRED]_2 -> eos)
+            if isinstance(jepa_proj, nn.ModuleList):
+                if "teacher_targets" not in batch:
+                    raise ValueError("Batch is missing 'teacher_targets' for multi-head teacher JEPA.")
+                teacher_targets = batch["teacher_targets"].to(device=device, dtype=torch.float32)  # [B, M, D]
+                v1_pred_idx = batch["v1_pred_indices"].to(device)  # [B, M]
+                num_heads = len(jepa_proj)
+                if teacher_targets.size(1) != num_heads:
+                    raise ValueError(
+                        f"teacher_targets has {teacher_targets.size(1)} targets but jepa_proj has {num_heads} heads."
+                    )
+
+                v1_out = model.model(input_ids=v1_ids, attention_mask=v1_mask, use_cache=False)
+                head_losses = []
+                head_cos = []
+                head_pred_std = []
+                head_tgt_std = []
+                proj_dtype = next(jepa_proj[0].parameters()).dtype
+
+                for m in range(num_heads):
+                    pred_m = v1_out.last_hidden_state[row_idx, v1_pred_idx[:, m]]
+                    pred_proj_m = jepa_proj[m](pred_m.to(proj_dtype))
+                    tgt_m = teacher_targets[:, m, :]
+                    if teacher_target_mean is not None:
+                        tgt_m = tgt_m - teacher_target_mean[m]
+
+                    loss_m, m_metrics = compute_jepa_loss(pred_proj_m, tgt_m)
+                    head_losses.append(loss_m)
+                    head_cos.append(m_metrics["jepa_cos_sim"])
+                    head_pred_std.append(m_metrics["pred_embed_std"])
+                    head_tgt_std.append(m_metrics["target_embed_std"])
+                    metrics[f"jepa_cos_sim_{m}"] = m_metrics["jepa_cos_sim"]
+
+                    # Track last head (final outcome [PRED]_2) for off-diagonal collapse check
+                    if m == num_heads - 1 and collect_embeddings is not None:
+                        pred_buf, tgt_buf = collect_embeddings
+                        pred_buf.append(F.normalize(pred_proj_m.detach().float(), dim=-1).cpu())
+                        tgt_buf.append(F.normalize(tgt_m.detach().float(), dim=-1).cpu())
+
+                jepa_loss = torch.stack(head_losses).mean()
+                total_val += jepa_weight * jepa_loss.item()
+                metrics["jepa_loss"] = jepa_loss.item()
+                metrics["jepa_cos_sim"] = sum(head_cos) / num_heads
+                metrics["jepa_neg_sim"] = 0.0
+                metrics["pred_embed_std"] = sum(head_pred_std) / num_heads
+                metrics["target_embed_std"] = sum(head_tgt_std) / num_heads
+
+                if do_backward:
+                    ((jepa_weight * jepa_loss) / grad_accum).backward()
+
+                metrics["total_loss"] = total_val
+                return metrics
+
             if "teacher_s_emb" not in batch:
                 raise ValueError("Batch is missing 'teacher_s_emb' for jepa_target_source='teacher'.")
 
@@ -570,6 +653,8 @@ def train(cfg: dict) -> dict:
         )
     jepa_target_pool = str(cfg.get("jepa_target_pool", "last"))
     jepa_teacher_target_key = str(cfg.get("jepa_teacher_target_key", "teacher_s_emb"))
+    raw_target_keys = cfg.get("jepa_teacher_target_keys", None)
+    jepa_teacher_target_keys = [str(k) for k in raw_target_keys] if raw_target_keys else [jepa_teacher_target_key]
     jepa_temperature = float(cfg.get("jepa_temperature", 0.1))
 
     collate_fn = make_collate_fn(
@@ -577,6 +662,7 @@ def train(cfg: dict) -> dict:
         pred_token_ids,
         jepa_target_source=jepa_target_source,
         jepa_teacher_target_key=jepa_teacher_target_key,
+        jepa_teacher_target_keys=jepa_teacher_target_keys,
     )
     batch_size = int(cfg.get("batch_size", 2))
     grad_accum = int(cfg.get("grad_accum_steps", 8))
@@ -597,27 +683,49 @@ def train(cfg: dict) -> dict:
     )
 
     jepa_center_target = bool(cfg.get("jepa_center_target", False))
-    jepa_proj: nn.Linear | None = None
+    jepa_proj: nn.Module | None = None
     teacher_target_mean: torch.Tensor | None = None
     if jepa_weight > 0.0 and jepa_target_source == "teacher":
         sample0 = train_ds[0]
-        if jepa_teacher_target_key not in sample0:
-            raise ValueError(
-                f"jepa_target_source='teacher' requires '{jepa_teacher_target_key}' in teacher cache records."
-            )
-        teacher_hidden_dim = int(sample0[jepa_teacher_target_key].shape[-1])
+        for k in jepa_teacher_target_keys:
+            if k not in sample0:
+                raise ValueError(
+                    f"jepa_target_source='teacher' requires '{k}' in teacher cache records."
+                )
+        teacher_hidden_dim = int(sample0[jepa_teacher_target_keys[0]].shape[-1])
         student_hidden_dim = int(model.config.hidden_size)
-        jepa_proj = build_jepa_projection(
-            student_hidden_dim=student_hidden_dim,
-            teacher_hidden_dim=teacher_hidden_dim,
-            device=device,
-            dtype=dtype,
-        )
-        if jepa_center_target:
-            teacher_target_mean = torch.stack(
-                [rec[jepa_teacher_target_key].float() for rec in train_ds], dim=0
-            ).mean(dim=0).to(device=device, dtype=torch.float32)
-            torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
+        if len(jepa_teacher_target_keys) == 1:
+            jepa_proj = build_jepa_projection(
+                student_hidden_dim=student_hidden_dim,
+                teacher_hidden_dim=teacher_hidden_dim,
+                device=device,
+                dtype=dtype,
+            )
+            if jepa_center_target:
+                key0 = jepa_teacher_target_keys[0]
+                teacher_target_mean = torch.stack(
+                    [rec[key0].float() for rec in train_ds], dim=0
+                ).mean(dim=0).to(device=device, dtype=torch.float32)
+                torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
+        else:
+            jepa_proj = nn.ModuleList(
+                [
+                    build_jepa_projection(
+                        student_hidden_dim=student_hidden_dim,
+                        teacher_hidden_dim=teacher_hidden_dim,
+                        device=device,
+                        dtype=dtype,
+                    )
+                    for _ in jepa_teacher_target_keys
+                ]
+            )
+            if jepa_center_target:
+                means = [
+                    torch.stack([rec[k].float() for rec in train_ds], dim=0).mean(dim=0)
+                    for k in jepa_teacher_target_keys
+                ]
+                teacher_target_mean = torch.stack(means, dim=0).to(device=device, dtype=torch.float32)
+                torch.save(teacher_target_mean.cpu(), output_dir / "teacher_target_mean.pt")
 
     trainable_params = list(model.parameters())
     if jepa_proj is not None:
@@ -650,11 +758,12 @@ def train(cfg: dict) -> dict:
     global_step = 0
     start_time = time.time()
 
-    proj_desc = (
-        f", proj={jepa_proj.in_features}->{jepa_proj.out_features}(bias=False)"
-        if jepa_proj is not None
-        else ""
-    )
+    if isinstance(jepa_proj, nn.ModuleList):
+        proj_desc = f", dual_proj={len(jepa_proj)}x({jepa_proj[0].in_features}->{jepa_proj[0].out_features}, bias=False, keys={jepa_teacher_target_keys})"
+    elif jepa_proj is not None:
+        proj_desc = f", proj={jepa_proj.in_features}->{jepa_proj.out_features}(bias=False)"
+    else:
+        proj_desc = ""
     print(
         f"Training {cfg.get('run_name', output_dir.name)} | "
         f"train={len(train_ds)} val={len(val_ds)} | epochs={epochs} | "

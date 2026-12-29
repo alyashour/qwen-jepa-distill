@@ -353,3 +353,61 @@ def test_collate_custom_teacher_target_key():
     )
     batch = collate([rec])
     assert torch.allclose(batch["teacher_s_emb"][0], mean_vec.float())
+
+
+def test_dual_pred_teacher_jepa_gradients_and_average_loss():
+    torch.manual_seed(77)
+    vocab_size, student_dim, teacher_dim, k_top = 32, 16, 24, 4
+    model = _DummyCausalLM(vocab_size=vocab_size, hidden_size=student_dim)
+    jepa_proj = nn.ModuleList(
+        [
+            build_jepa_projection(student_dim, teacher_dim),
+            build_jepa_projection(student_dim, teacher_dim),
+        ]
+    )
+    assert jepa_proj[0].bias is None and jepa_proj[1].bias is None
+
+    rec = {
+        "prompt_ids": torch.tensor([1, 2, 3], dtype=torch.int32),
+        "solution_ids": torch.tensor([4, 5, 6], dtype=torch.int32),
+        "topk_ids": torch.randint(0, vocab_size, (3, k_top), dtype=torch.int32),
+        "topk_logprobs": F.log_softmax(torch.randn(3, k_top), dim=-1).to(torch.float16),
+        "teacher_s_mean_emb": torch.randn(teacher_dim, dtype=torch.float16),
+        "teacher_s_emb": torch.randn(teacher_dim, dtype=torch.float16),
+    }
+    collate = make_collate_fn(
+        pad_token_id=0,
+        pred_token_ids=[30, 31],
+        jepa_target_source="teacher",
+        jepa_teacher_target_keys=["teacher_s_mean_emb", "teacher_s_emb"],
+    )
+    batch = collate([rec])
+    assert batch["teacher_targets"].shape == (1, 2, teacher_dim)
+    assert batch["v1_pred_indices"].tolist() == [[3, 4]]
+
+    means = torch.zeros(2, teacher_dim)
+    pred_buf: list[torch.Tensor] = []
+    tgt_buf: list[torch.Tensor] = []
+    metrics = compute_and_backward_losses(
+        model=model,
+        batch=batch,
+        kd_alpha=0.0,
+        temperature=2.0,
+        kl_type="reverse",
+        jepa_weight=0.5,
+        device=torch.device("cpu"),
+        grad_accum=1,
+        do_backward=True,
+        jepa_loss_type="cosine",
+        jepa_target_source="teacher",
+        jepa_proj=jepa_proj,
+        collect_embeddings=(pred_buf, tgt_buf),
+        teacher_target_mean=means,
+    )
+
+    assert jepa_proj[0].weight.grad is not None and jepa_proj[0].weight.grad.abs().sum().item() > 0
+    assert jepa_proj[1].weight.grad is not None and jepa_proj[1].weight.grad.abs().sum().item() > 0
+    assert model.model.proj.weight.grad is not None and model.model.proj.weight.grad.abs().sum().item() > 0
+    assert batch["teacher_targets"].grad is None
+    assert abs(metrics["jepa_cos_sim"] - 0.5 * (metrics["jepa_cos_sim_0"] + metrics["jepa_cos_sim_1"])) < 1e-6
+    assert len(pred_buf) == 1 and len(tgt_buf) == 1
