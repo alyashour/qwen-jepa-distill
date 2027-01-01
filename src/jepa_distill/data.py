@@ -8,17 +8,10 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
-from datasets import load_dataset
+from jepa_distill.model_family import QWEN3_FALLBACK_TEMPLATE, format_chat_prompt
 
 
-PROMPT_TEMPLATE = (
-    "<|im_start|>user\n"
-    "Solve the following math problem step by step. "
-    "End your solution with '#### <number>'.\n\n"
-    "{question}<|im_end|>\n"
-    "<|im_start|>assistant\n"
-    "<think>\n\n</think>\n\n"
-)
+PROMPT_TEMPLATE = QWEN3_FALLBACK_TEMPLATE
 
 
 @dataclass(frozen=True)
@@ -30,9 +23,9 @@ class MathExample:
     dataset: str
 
 
-def format_prompt(question: str) -> str:
-    """Format a math question consistently for teacher, student, and eval."""
-    return PROMPT_TEMPLATE.format(question=question.strip())
+def format_prompt(question: str, tokenizer=None, enable_thinking: bool = False) -> str:
+    """Format a math question consistently across any chat model family."""
+    return format_chat_prompt(question, tokenizer=tokenizer, enable_thinking=enable_thinking)
 
 
 def normalize_number(raw: str) -> str | None:
@@ -132,7 +125,9 @@ def load_math_dataset(
     max_samples: int | None = None,
     seed: int = 42,
 ) -> list[MathExample]:
-    """Load GSM8K (ID), SVAMP (OOD), or ASDiv (OOD) into unified MathExamples."""
+    """Load GSM8K (ID), SVAMP (OOD), ASDiv (OOD), or MetaMathQA into unified MathExamples."""
+    from datasets import load_dataset
+
     key = name.lower().strip()
     examples: list[MathExample] = []
 
@@ -199,8 +194,46 @@ def load_math_dataset(
                     dataset="asdiv",
                 )
             )
+    elif key == "metamath":
+        ds = load_dataset("meta-math/MetaMathQA", split="train")
+        for idx, row in enumerate(ds):
+            qtype = str(row.get("type", ""))
+            if not qtype.startswith("GSM"):
+                continue
+            q = str(row.get("query", "")).strip()
+            resp = str(row.get("response", "")).strip()
+            gold = extract_numerical_answer(resp)
+            if not q or gold is None:
+                continue
+            # Normalize MetaMath's "The answer is: X" ending to "#### X"
+            sol = re.sub(r"The answer is:\s*[^\n]+$", f"#### {gold}", resp).strip()
+            if "####" not in sol:
+                sol = f"{sol}\n#### {gold}"
+            examples.append(
+                MathExample(
+                    example_id=f"metamath_{idx}",
+                    question=q,
+                    solution=sol,
+                    answer=gold,
+                    dataset="metamath",
+                )
+            )
+    elif key == "gsm8k+metamath":
+        gsm = load_math_dataset("gsm8k", split=split, max_samples=None, seed=seed)
+        seen = {ex.question for ex in gsm}
+        meta_budget = max(0, max_samples - len(gsm)) if max_samples is not None else None
+        meta_all = load_math_dataset("metamath", split="train", max_samples=None, seed=seed)
+        meta_dedup = [ex for ex in meta_all if ex.question not in seen]
+        if meta_budget is not None and meta_budget < len(meta_dedup):
+            rng = random.Random(seed)
+            idxs = list(range(len(meta_dedup)))
+            rng.shuffle(idxs)
+            meta_dedup = [meta_dedup[i] for i in sorted(idxs[:meta_budget])]
+        return gsm + meta_dedup
     else:
-        raise ValueError(f"Unsupported dataset: {name}. Choose from gsm8k, svamp, asdiv.")
+        raise ValueError(
+            f"Unsupported dataset: {name}. Choose from gsm8k, svamp, asdiv, metamath, gsm8k+metamath."
+        )
 
     if max_samples is not None and max_samples < len(examples):
         rng = random.Random(seed)

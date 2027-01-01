@@ -65,7 +65,7 @@ def generate_teacher_solution(
     max_new_tokens: int = 256,
 ) -> str:
     """Generate a concise greedy solution from the teacher."""
-    prompt = format_prompt(question)
+    prompt = format_prompt(question, tokenizer=tokenizer)
     inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
     out = model.generate(
         **inputs,
@@ -93,7 +93,7 @@ def generate_teacher_solutions_batched(
     try:
         for start in tqdm(range(0, len(questions), batch_size), desc="Generating teacher solutions"):
             chunk = questions[start : start + batch_size]
-            prompts = [format_prompt(q) for q in chunk]
+            prompts = [format_prompt(q, tokenizer=tokenizer) for q in chunk]
             inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
             prompt_width = inputs["input_ids"].shape[1]
             out = model.generate(
@@ -130,7 +130,7 @@ def extract_teacher_record(
     dividing cached log-probs by any temperature tau and applying softmax reproduces
     softmax(z / tau) on the Top-K set!
     """
-    prompt_text = format_prompt(example.question)
+    prompt_text = format_prompt(example.question, tokenizer=tokenizer)
     prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=True)
     sol_ids = tokenizer.encode(solution_text, add_special_tokens=False)
     if tokenizer.eos_token_id is not None:
@@ -263,6 +263,7 @@ def augment_teacher_cache_mean_emb(
 def build_teacher_cache(
     model_id: str,
     output_dir: Path,
+    dataset: str = "gsm8k",
     split: str = "train",
     max_samples: int | None = None,
     topk: int = 64,
@@ -277,7 +278,7 @@ def build_teacher_cache(
 ) -> dict:
     """Cache teacher outputs into resumable sharded .pt files."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    examples = load_math_dataset("gsm8k", split=split, max_samples=max_samples, seed=seed)
+    examples = load_math_dataset(dataset, split=split, max_samples=max_samples, seed=seed)
     model, tokenizer = load_teacher_4bit(model_id)
 
     solutions: list[str] = [ex.solution for ex in examples]
@@ -376,6 +377,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Cache offline Qwen3-4B Top-K logits and embeddings.")
     p.add_argument("--teacher-model", default="unsloth/Qwen3-4B-bnb-4bit")
     p.add_argument("--output-dir", type=Path, default=Path("data/teacher_cache"))
+    p.add_argument("--dataset", default="gsm8k", choices=["gsm8k", "metamath", "gsm8k+metamath"])
     p.add_argument("--split", default="train")
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--topk", type=int, default=64)
@@ -412,6 +414,7 @@ if __name__ == "__main__":
         build_teacher_cache(
             model_id=args.teacher_model,
             output_dir=args.output_dir,
+            dataset=args.dataset,
             split=args.split,
             max_samples=args.max_samples,
             topk=args.topk,

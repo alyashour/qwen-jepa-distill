@@ -70,7 +70,7 @@ def jepa_rerank_candidates(
 ) -> tuple[str, list[float]]:
     """Select the candidate solution whose latent z_y best matches JEPA prediction z_hat."""
     device = next(model.parameters()).device
-    prompt_ids = tokenizer.encode(format_prompt(question), add_special_tokens=True)
+    prompt_ids = tokenizer.encode(format_prompt(question, tokenizer=tokenizer), add_special_tokens=True)
     v1_ids = torch.tensor([prompt_ids + pred_token_ids], dtype=torch.long, device=device)
     v1_out = model.model(input_ids=v1_ids, use_cache=False)
     z_hat = v1_out.last_hidden_state[0, -1].float()
@@ -121,7 +121,7 @@ def evaluate_math(
     if rerank_n > 1:
         # Sample N candidates per question and pick best via JEPA latent cosine similarity
         for ex in tqdm(examples, desc=f"Eval+JEPA-Rerank(N={rerank_n}) {dataset}"):
-            prompt = format_prompt(ex.question)
+            prompt = format_prompt(ex.question, tokenizer=tokenizer)
             inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
             out = model.generate(
                 **inputs,
@@ -159,7 +159,7 @@ def evaluate_math(
     else:
         for start in tqdm(range(0, len(examples), batch_size), desc=f"Eval {dataset}"):
             batch_ex = examples[start : start + batch_size]
-            prompts = [format_prompt(ex.question) for ex in batch_ex]
+            prompts = [format_prompt(ex.question, tokenizer=tokenizer) for ex in batch_ex]
             inputs = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
             prompt_width = inputs["input_ids"].shape[1]
 

@@ -54,7 +54,7 @@ def extract_question_embeddings(
 
     embs = []
     for q in tqdm(questions, desc=f"Extracting embeddings ({Path(model_path).name})"):
-        ids = tokenizer.encode(format_prompt(q), return_tensors="pt").to(device)
+        ids = tokenizer.encode(format_prompt(q, tokenizer=tokenizer), return_tensors="pt").to(device)
         out = model.model(input_ids=ids, use_cache=False)
         embs.append(out.last_hidden_state[0, -1].float().cpu().numpy())
     return np.stack(embs, axis=0)

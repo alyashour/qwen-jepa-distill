@@ -37,16 +37,23 @@ def generate_reply(
     device: torch.device,
 ) -> tuple[str, float, int]:
     if mode == "math":
-        prompt = format_prompt(user_text)
+        prompt = format_prompt(user_text, tokenizer=tokenizer)
         inputs = tokenizer(prompt, return_tensors="pt").to(device)
     else:
         messages = [{"role": "user", "content": user_text}]
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
+        try:
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         inputs = tokenizer(prompt, return_tensors="pt").to(device)
 
     t0 = time.perf_counter()

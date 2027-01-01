@@ -114,6 +114,10 @@ class VocabRemapTokenizer:
         self.unk_token_id = vocab_map.fallback_new_id
 
     @property
+    def chat_template(self):
+        return getattr(self.base, "chat_template", None)
+
+    @property
     def padding_side(self) -> str:
         return self.base.padding_side
 

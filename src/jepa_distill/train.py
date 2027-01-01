@@ -23,6 +23,7 @@ from jepa_distill.losses import (
     compute_off_diag_cos_sim,
     compute_topk_kl_loss,
 )
+from jepa_distill.model_family import resolve_layer_index, select_pred_token_ids
 from jepa_distill.vocab_prune import (
     VocabMap,
     copy_vocab_map_if_present,
@@ -39,38 +40,8 @@ def set_seed(seed: int) -> None:
 
 
 def get_pred_token_ids(tokenizer, num_pred_tokens: int) -> list[int]:
-    """Select deterministic reserved token IDs for LLM-JEPA [PRED] tokens.
-
-    Using existing reserved special tokens keeps vocab_size and total parameter
-    count 100% identical between Standard KD and LLM-JEPA students.
-    """
-    candidates = [
-        "<|vision_pad|>",
-        "<|image_pad|>",
-        "<|video_pad|>",
-        "<|object_ref_start|>",
-        "<|object_ref_end|>",
-        "<|box_start|>",
-        "<|box_end|>",
-        "<|quad_start|>",
-    ]
-    ids: list[int] = []
-    for tok in candidates:
-        tid = tokenizer.convert_tokens_to_ids(tok)
-        if tid is not None and tid != tokenizer.unk_token_id and tid not in ids:
-            ids.append(int(tid))
-        if len(ids) >= num_pred_tokens:
-            return ids[:num_pred_tokens]
-
-    # Fallback: use high-index tokens near end of vocab
-    vocab_size = len(tokenizer)
-    offset = 1
-    while len(ids) < num_pred_tokens:
-        tid = vocab_size - offset
-        if tid not in ids:
-            ids.append(tid)
-        offset += 1
-    return ids[:num_pred_tokens]
+    """Select deterministic reserved token IDs for [PRED] tokens across model families."""
+    return select_pred_token_ids(tokenizer, num_pred_tokens)
 
 
 class TeacherCacheDataset(Dataset):
@@ -678,7 +649,10 @@ def train(cfg: dict) -> dict:
     jepa_center_target = bool(cfg.get("jepa_center_target", False))
     jepa_pca_dim = cfg.get("jepa_pca_dim", None)
     jepa_pca_whiten_power = float(cfg.get("jepa_pca_whiten_power", 0.5))
-    jepa_student_layer_idx = int(cfg.get("jepa_student_layer_idx", -1))
+    jepa_student_layer_idx = resolve_layer_index(
+        int(model.config.num_hidden_layers),
+        cfg.get("jepa_student_layer_idx", -1),
+    )
     jepa_proj: nn.Linear | None = None
     teacher_target_mean: torch.Tensor | None = None
     teacher_pca_matrix: torch.Tensor | None = None

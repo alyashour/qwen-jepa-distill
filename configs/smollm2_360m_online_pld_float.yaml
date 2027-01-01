@@ -1,0 +1,37 @@
+run_name: smollm2_360m_online_pld_float
+teacher_model_path: HuggingFaceTB/SmolLM2-1.7B-Instruct
+student_init_path: HuggingFaceTB/SmolLM2-360M-Instruct
+output_dir: checkpoints/smollm2_360m_online_pld_float
+dataset: gsm8k+metamath
+max_samples: 20000
+val_fraction: 0.05
+max_seq_len: 512
+epochs: 3
+batch_size: 2
+grad_accum_steps: 8
+learning_rate: 5.0e-5
+teacher_learning_rate: 2.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+kd_alpha: 0.5
+temperature: 2.0
+kl_type: reverse
+topk: 64
+jepa_weight: 0.5
+teacher_float_weight: 0.1
+teacher_lora_r: 8
+teacher_lora_alpha: 16.0
+teacher_lora_start_depth: 0.5
+teacher_lora_modules:
+  - q_proj
+  - v_proj
+jepa_student_layer_idx: 0.78
+jepa_teacher_layer_idx: 0.78
+tail_tokens: 12
+num_pred_tokens: 2
+ema_mean_momentum: 0.99
+teacher_load_in_4bit: true
+gradient_checkpointing: false
+use_8bit_adam: true
+log_every: 50
+seed: 42
